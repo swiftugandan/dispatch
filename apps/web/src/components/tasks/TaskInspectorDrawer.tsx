@@ -105,17 +105,17 @@ export function TaskInspectorDrawer({
   // While a run is active, keep the file list current even when this tab did not start the run.
   // Polled refreshes are silent (no spinner or error reset) and skipped while a request is
   // pending or the browser tab is hidden.
-  const silentFilesRefreshRef = useRef(false);
+  const silentFilesRefreshRef = useRef<string | null>(null);
   const filesRequestPendingRef = useRef(false);
   useEffect(() => {
     if (!isRunning || activeTab !== 'files') return;
     const timer = window.setInterval(() => {
       if (document.hidden || filesRequestPendingRef.current) return;
-      silentFilesRefreshRef.current = true;
+      silentFilesRefreshRef.current = activeTaskId ?? null;
       setFilesRefreshTick((n) => n + 1);
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [isRunning, activeTab]);
+  }, [isRunning, activeTab, activeTaskId]);
 
   const filesLogKey = activeTab === 'files' ? logRefreshKey : 0;
   useEffect(() => {
@@ -126,8 +126,8 @@ export function TaskInspectorDrawer({
     }
     if (activeTab !== 'files') return;
     let cancelled = false;
-    const silent = silentFilesRefreshRef.current;
-    silentFilesRefreshRef.current = false;
+    const silent = activeTaskId !== null && silentFilesRefreshRef.current === activeTaskId;
+    silentFilesRefreshRef.current = null;
     filesRequestPendingRef.current = true;
     if (!silent) {
       setLoadingFiles(true);
@@ -190,12 +190,13 @@ export function TaskInspectorDrawer({
   // While a run is active the worker appends to the activity log on its own, so poll for new
   // entries. Polled refreshes are silent: they keep the current list on failure.
   const [logsPollTick, setLogsPollTick] = useState(0);
-  const silentLogsRefreshRef = useRef(false);
+  // Holds the task a polled refresh was requested for, so a task switch is never treated as silent.
+  const silentLogsRefreshRef = useRef<string | null>(null);
   useEffect(() => {
     if (!isRunning || !activeTaskId) return;
     const timer = window.setInterval(() => {
       if (document.hidden) return;
-      silentLogsRefreshRef.current = true;
+      silentLogsRefreshRef.current = activeTaskId ?? null;
       setLogsPollTick((n) => n + 1);
     }, 4000);
     return () => window.clearInterval(timer);
@@ -207,8 +208,8 @@ export function TaskInspectorDrawer({
       return;
     }
     let cancelled = false;
-    const silent = silentLogsRefreshRef.current;
-    silentLogsRefreshRef.current = false;
+    const silent = activeTaskId !== null && silentLogsRefreshRef.current === activeTaskId;
+    silentLogsRefreshRef.current = null;
     if (!silent) setLoadingLogs(true);
     loadTaskLogs(userId, activeTaskId)
       .then((rows) => {

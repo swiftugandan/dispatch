@@ -120,9 +120,14 @@ export function createAgentActivities(deps: AgentActivityDeps) {
             // tab is attached to the run.
             const entry = describeRunEventForLog(actorId, payload);
             if (entry) {
-              await deps.db.appendTaskLog(ownerId, taskId, entry).catch((logErr) => {
+              try {
+                await deps.db.appendTaskLog(ownerId, taskId, entry);
+                await deps.coord
+                  .publishBoardEvent(ownerId, { type: 'task_log_added', taskId })
+                  .catch(() => {});
+              } catch (logErr) {
                 log.warn('task_log_append_failed', { error: logErr });
-              });
+              }
             }
           };
 
