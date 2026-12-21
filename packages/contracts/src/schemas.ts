@@ -100,25 +100,36 @@ export const authLoginRequestSchema = z.object({
 
 // --- Board REST API Schemas ---
 
-export const createTaskRequestSchema = z.object({
-  code: z.string().trim().min(1).max(16).optional(),
+const taskFieldShape = {
+  code: z.string().trim().min(1).max(16),
   title: z.string().trim().min(1, 'Title is required.').max(VALIDATION_LIMITS.titleMax),
-  description: z.string().max(VALIDATION_LIMITS.descriptionMax).optional().default(''),
-  column: columnIdSchema.optional().default('backlog'),
-  priority: priorityLevelSchema.optional().default('medium'),
-  assigneeId: z.union([z.literal('none'), workerActorIdSchema]).optional().default('none'),
-  liveStatus: z
-    .string()
-    .max(VALIDATION_LIMITS.liveStatusMax)
-    .optional()
-    .default('Queued in backlog'),
-  deliverable: z.string().max(VALIDATION_LIMITS.deliverableMax).optional().default(''),
-  chiefNotes: z.string().max(VALIDATION_LIMITS.chiefNotesMax).optional().default(''),
-  revisionCount: z.number().int().min(0).max(100).optional().default(0),
-  order: z.number().min(-1_000_000).max(1_000_000).optional().default(0),
+  description: z.string().max(VALIDATION_LIMITS.descriptionMax),
+  column: columnIdSchema,
+  priority: priorityLevelSchema,
+  assigneeId: z.union([z.literal('none'), workerActorIdSchema]),
+  liveStatus: z.string().max(VALIDATION_LIMITS.liveStatusMax),
+  deliverable: z.string().max(VALIDATION_LIMITS.deliverableMax),
+  chiefNotes: z.string().max(VALIDATION_LIMITS.chiefNotesMax),
+  revisionCount: z.number().int().min(0).max(100),
+  order: z.number().min(-1_000_000).max(1_000_000),
+};
+
+export const createTaskRequestSchema = z.object({
+  code: taskFieldShape.code.optional(),
+  title: taskFieldShape.title,
+  description: taskFieldShape.description.optional().default(''),
+  column: taskFieldShape.column.optional().default('backlog'),
+  priority: taskFieldShape.priority.optional().default('medium'),
+  assigneeId: taskFieldShape.assigneeId.optional().default('none'),
+  liveStatus: taskFieldShape.liveStatus.optional().default('Queued in backlog'),
+  deliverable: taskFieldShape.deliverable.optional().default(''),
+  chiefNotes: taskFieldShape.chiefNotes.optional().default(''),
+  revisionCount: taskFieldShape.revisionCount.optional().default(0),
+  order: taskFieldShape.order.optional().default(0),
 });
 
-export const updateTaskRequestSchema = createTaskRequestSchema.partial();
+// Built from the default-free shape: a partial update must only touch the fields that were sent.
+export const updateTaskRequestSchema = z.object(taskFieldShape).partial();
 
 export const appendTaskLogRequestSchema = z.object({
   actorId: actorIdSchema,
