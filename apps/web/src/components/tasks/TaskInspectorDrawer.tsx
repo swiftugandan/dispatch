@@ -102,6 +102,13 @@ export function TaskInspectorDrawer({
     setDeleting(false);
   }, [activeTaskId]);
 
+  // While a run is active, keep the file list current even when this tab did not start the run.
+  useEffect(() => {
+    if (!isRunning || activeTab !== 'files') return;
+    const timer = window.setInterval(() => setFilesRefreshTick((n) => n + 1), 5000);
+    return () => window.clearInterval(timer);
+  }, [isRunning, activeTab]);
+
   const filesLogKey = activeTab === 'files' ? logRefreshKey : 0;
   useEffect(() => {
     if (!activeTaskId) {

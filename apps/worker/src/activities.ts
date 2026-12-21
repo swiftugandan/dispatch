@@ -320,6 +320,11 @@ export function createAgentActivities(deps: AgentActivityDeps) {
                   content: event.content?.slice(0, 800) ?? '',
                   isError: event.isError,
                 });
+                // Publish file changes as they happen so the Files tab fills in during a long
+                // turn. Only files whose content changed are uploaded.
+                await sandboxSession
+                  .syncToObjectStore()
+                  .catch((syncErr) => log.warn('workspace_sync_failed', { error: syncErr }));
               }
             }
 
@@ -340,9 +345,10 @@ export function createAgentActivities(deps: AgentActivityDeps) {
               log.warn('checkpoint_save_failed', { error: cpErr });
             }
 
-            const workspaceFiles = await sandboxSession
-              .syncToObjectStore()
-              .catch(() => [] as string[]);
+            const workspaceFiles = await sandboxSession.syncToObjectStore().catch((syncErr) => {
+              log.warn('workspace_sync_failed', { error: syncErr });
+              return [] as string[];
+            });
 
             const pendingApproval = mcpSession.getPendingPauseApproval();
             if (pauseRequestedForApproval && pendingApproval) {
