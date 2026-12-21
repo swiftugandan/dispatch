@@ -1,10 +1,39 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
+import defaultFirebaseConfig from '../../firebase-applet-config.json';
+
+function envOrFallback(envVal: string | undefined, fallback: string): string {
+  const trimmed = envVal?.trim();
+  return trimmed ? trimmed : fallback;
+}
+
+const firebaseConfig = {
+  apiKey: envOrFallback(import.meta.env.VITE_FIREBASE_API_KEY, defaultFirebaseConfig.apiKey),
+  authDomain: envOrFallback(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN, defaultFirebaseConfig.authDomain),
+  projectId: envOrFallback(import.meta.env.VITE_FIREBASE_PROJECT_ID, defaultFirebaseConfig.projectId),
+  storageBucket: envOrFallback(
+    import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+    defaultFirebaseConfig.storageBucket,
+  ),
+  messagingSenderId: envOrFallback(
+    import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+    defaultFirebaseConfig.messagingSenderId,
+  ),
+  appId: envOrFallback(import.meta.env.VITE_FIREBASE_APP_ID, defaultFirebaseConfig.appId),
+  measurementId: envOrFallback(
+    import.meta.env.VITE_FIREBASE_MEASUREMENT_ID,
+    defaultFirebaseConfig.measurementId ?? '',
+  ),
+};
+
+const firestoreDatabaseId = envOrFallback(
+  import.meta.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID,
+  defaultFirebaseConfig.firestoreDatabaseId,
+);
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = getFirestore(app, firestoreDatabaseId);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });

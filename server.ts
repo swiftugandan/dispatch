@@ -56,7 +56,7 @@ const __dirname = path.dirname(__filename);
 const MODEL_ID: ModelId = 'gemini-helium';
 const PORT = 3000;
 const BOOT_TIME_MS = Date.now();
-const ADMIN_EMAIL = (process.env.ADMIN_EMAIL?.trim() || 'swiftugandan@gmail.com').toLowerCase();
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL?.trim() || '').toLowerCase();
 
 function resolveModelId(raw: unknown, fallback: ModelId = MODEL_ID): ModelId {
   if (typeof raw === 'string' && ALLOWED_MODELS.includes(raw as ModelId)) {
