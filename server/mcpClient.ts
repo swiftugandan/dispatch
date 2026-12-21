@@ -60,7 +60,7 @@ export function parseWwwAuthenticateHeader(header: string | null): {
   const scheme = trimmed.slice(0, spaceIdx).toLowerCase();
   const rest = trimmed.slice(spaceIdx + 1);
   const params: Record<string, string> = {};
-  const regex = /([a-zA-Z0-9_\-]+)\s*=\s*(?:"([^"]*)"|([^\s,]+))/g;
+  const regex = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|([^\s,]+))/g;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(rest)) !== null) {
     const key = match[1].toLowerCase();

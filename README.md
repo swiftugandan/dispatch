@@ -50,8 +50,13 @@ Powered by [`libfx`](https://fx.sh/docs/lib) (`libfx/node`), Gemini (`gemini-hel
 ## Project Structure
 
 ```text
-├── server.ts                  # Express server, libfx SSE endpoints, MCP/research/chief tools
+├── server.ts                  # Thin HTTP bootstrap (createApp, Vite/dist serving, shutdown)
 ├── server/
+│   ├── app.ts                 # Injectable createApp() Express factory
+│   ├── http/                  # Zod validation middleware, rate limiter, structured errors
+│   ├── routes/                # Domain routers (admin, agent/chief SSE, MCP, workspace)
+│   ├── runtime/               # Active worker registry, SSE helpers, checkpoint/prompt utils
+│   ├── tools/                 # Chief, worker, live web research, and sandbox tool builders
 │   ├── firebaseAuth.ts        # RS256 Firebase ID token verification middleware
 │   ├── mcpClient.ts           # Streamable HTTP MCP client (JSON/SSE, sessions, pagination)
 │   ├── mcpGuard.ts            # SHA-256 schema pinning, write classification, approval broker
@@ -60,17 +65,16 @@ Powered by [`libfx`](https://fx.sh/docs/lib) (`libfx/node`), Gemini (`gemini-hel
 │   ├── urlSafety.ts           # SSRF guard: IPv4/IPv6/DNS checks & safe manual redirects
 │   └── workspaceSandbox.ts    # Per-task isolated filesystem & allowlisted command runner
 ├── src/
-│   ├── App.tsx                # Auth gate, Firestore listeners, auto-report & MCP approval flow
-│   ├── shared/                # Shared DTOs, actor roster, MCP types, limits, formatting
-│   ├── hooks/                 # Shared UI hooks (focus trap)
-│   ├── lib/                   # Firebase client, transactional Firestore store, SSE & MCP APIs
-│   └── components/            # LandingPage, ActorStage, WorkspaceToolbar, KanbanBoard,
-│                              # TaskListView, ChiefDock, TaskModals, AdminSettingsModal,
-│                              # McpConnectorsPanel, McpApprovalCard, MarkdownView, Select,
-│                              # ActorAvatar, ToastHost, ErrorBoundary
+│   ├── App.tsx                # Auth gate, context composition, and workspace shell
+│   ├── shared/                # Shared DTOs, Zod schemas, actor roster, MCP types, formatting
+│   ├── contexts/              # Domain providers (WorkspaceData, Execution, McpGovernance, Toast)
+│   ├── hooks/                 # Workspace UI shortcuts/filters & focus trap hooks
+│   ├── lib/                   # Firebase client, modular Firestore store/*, SSE & MCP APIs
+│   └── components/            # Modular UI panels (landing/, tasks/, admin/, mcp/, board, dock)
 ├── tests/
 │   ├── core.test.ts           # Unit tests for URL safety and shared formatting utilities
-│   └── mcp.test.ts            # Unit tests for MCP vault, schema pinning, OAuth & guardrails
+│   ├── mcp.test.ts            # Unit tests for MCP vault, schema pinning, OAuth & guardrails
+│   └── routes.test.ts         # Express route integration tests (auth, Zod, sandbox, MCP, limits)
 ├── firestore.rules            # Strict owner-scoped Firestore security rules
 ├── firebase-blueprint.json    # Firestore data schema blueprint
 └── .env.example               # Environment variable template
@@ -114,10 +118,11 @@ npm run dev
 
 The server listens on `http://localhost:3000` with Vite middleware enabled.
 
-### Typecheck, Test & Build
+### Typecheck, Lint, Test & Build
 
 ```bash
 npm run lint
+npm run lint:code
 npm run lint:rules
 npm test
 npm run build

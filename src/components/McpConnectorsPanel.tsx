@@ -1,29 +1,21 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import {
-  AlertTriangle,
-  ArrowLeft,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Copy,
-  KeyRound,
-  Plug,
-  Plus,
-  RefreshCw,
-  Search,
-  ShieldCheck,
-  Trash2,
-} from 'lucide-react';
+import { AlertTriangle, ArrowLeft, ShieldCheck, Trash2 } from 'lucide-react';
 import { ActorAvatar } from './ActorAvatar';
+import { McpAuthSection } from './mcp/McpAuthSection';
+import { McpToolAllowlistSection } from './mcp/McpToolAllowlistSection';
+import { McpConnectorListView } from './mcp/McpConnectorListView';
+import {
+  ALL_ACTORS,
+  createBlankConnector,
+  statusMeta,
+  type FilterMode,
+  type LiveDiscoveredExtra,
+} from './mcp/mcpHelpers';
 import {
   ACTOR_ROSTER,
   MCP_PRESETS,
   MCP_VALIDATION_LIMITS,
-  WORKER_IDS,
-  type ActorId,
-  type McpAuthType,
   type McpConnectorDTO,
-  type McpConnectorRuntimeStatus,
   type McpDiscoverResponse,
   type McpPresetDefinition,
   type McpStatusResponse,
@@ -37,9 +29,7 @@ import {
   saveMcpConnectorCredentials,
   startMcpOAuth,
 } from '../lib/mcpApi';
-import { makeMcpConnectorId, sanitizeMcpSlug } from '../lib/store';
-
-const ALL_ACTORS: ActorId[] = ['elena', ...WORKER_IDS];
+import { sanitizeMcpSlug } from '../lib/store';
 
 interface McpConnectorsPanelProps {
   connectors: McpConnectorDTO[];
@@ -47,109 +37,6 @@ interface McpConnectorsPanelProps {
   onSaveConnector: (connector: McpConnectorDTO) => Promise<void>;
   onToggleConnectorEnabled: (connectorId: string, enabled: boolean) => Promise<void>;
   onDeleteConnector: (connectorId: string) => Promise<void>;
-}
-
-type FilterMode = 'all' | 'active' | 'attention';
-
-interface LiveDiscoveredExtra {
-  rawDescription: string;
-  previousDescription?: string;
-  inputSchema: Record<string, unknown>;
-  driftedFromPin: boolean;
-  previousHash?: string;
-}
-
-function createBlankConnector(preset?: McpPresetDefinition): McpConnectorDTO {
-  return {
-    id: makeMcpConnectorId(),
-    name: preset?.name ?? '',
-    slug: preset?.slug ?? '',
-    url: preset?.url ?? 'https://',
-    authType: preset?.authType ?? 'oauth',
-    enabled: true,
-    agentScopeMode: 'all',
-    scopedActors: [...ALL_ACTORS],
-    writePolicy: 'confirm',
-    allowedTools: [],
-    pinnedHashes: {},
-    discoveredTools: [],
-    oauthClientId: '',
-    oauthScope: '',
-    oauthRegistrationMode: 'none',
-    headerNames: [],
-    negotiatedProtocolVersion: '',
-    serverName: '',
-    serverVersion: '',
-    lastDiscoveredAt: null,
-  };
-}
-
-function formatHost(rawUrl: string): string {
-  try {
-    const u = new URL(rawUrl);
-    return `${u.host}${u.pathname === '/' ? '' : u.pathname}`;
-  } catch {
-    return rawUrl;
-  }
-}
-
-function statusMeta(
-  connector: McpConnectorDTO,
-  runtime?: McpConnectorRuntimeStatus,
-): { label: string; colorClass: string; needsAttention: boolean } {
-  const hasDrift = connector.allowedTools.some((name) => {
-    const pin = connector.pinnedHashes[name];
-    const disc = connector.discoveredTools.find((t) => t.name === name);
-    return Boolean(pin && disc?.schemaHash && pin !== disc.schemaHash);
-  });
-  if (hasDrift) {
-    return { label: 'Schema changed', colorClass: 'text-[#D97706]', needsAttention: true };
-  }
-  if (!runtime) {
-    if (connector.authType === 'none') {
-      return { label: 'Public', colorClass: 'text-[#16A34A]', needsAttention: false };
-    }
-    return { label: 'Checking…', colorClass: 'text-[#6B7280]', needsAttention: false };
-  }
-  switch (runtime.state) {
-    case 'public':
-      return { label: 'Public', colorClass: 'text-[#16A34A]', needsAttention: false };
-    case 'connected':
-      return { label: 'Connected', colorClass: 'text-[#16A34A]', needsAttention: false };
-    case 'configured':
-      return {
-        label: runtime.credentialHint ? `Configured (${runtime.credentialHint})` : 'Configured',
-        colorClass: 'text-[#16A34A]',
-        needsAttention: false,
-      };
-    case 'step_up_required':
-      return { label: 'Step-up needed', colorClass: 'text-[#D97706]', needsAttention: true };
-    case 'expired':
-      return { label: 'Token expired', colorClass: 'text-[#DC2626]', needsAttention: true };
-    case 'circuit_open':
-      return { label: 'Degraded', colorClass: 'text-[#DC2626]', needsAttention: true };
-    default:
-      return { label: 'Needs auth', colorClass: 'text-[#D97706]', needsAttention: true };
-  }
-}
-
-function authModeLabel(authType: McpAuthType): string {
-  switch (authType) {
-    case 'oauth':
-      return 'OAuth 2.1';
-    case 'bearer':
-      return 'Bearer';
-    case 'headers':
-      return 'Headers';
-    default:
-      return 'Public';
-  }
-}
-
-function scopeSummary(c: McpConnectorDTO): string {
-  if (c.agentScopeMode === 'all') return 'All agents';
-  if (c.scopedActors.length === 0) return 'No agents';
-  return c.scopedActors.map((id) => ACTOR_ROSTER[id].name).join(', ');
 }
 
 export function McpConnectorsPanel({
@@ -378,8 +265,6 @@ export function McpConnectorsPanel({
       });
       setLiveExtras(extras);
 
-      // Fail-closed: keep only previously allowlisted tools that still exist & have NOT drifted.
-      // Auto-select read-only tools ONLY on a connector's very first discovery if none are selected yet.
       const driftedNames = new Set(result.tools.filter((t) => t.driftedFromPin).map((t) => t.name));
       const existingAllowed = targetDraft.allowedTools.filter(
         (name) => compactTools.some((t) => t.name === name) && !driftedNames.has(name),
@@ -583,34 +468,9 @@ export function McpConnectorsPanel({
     });
   }, [connectors, filterMode, searchQuery, statusData]);
 
-  // --- SUBVIEW: ADD / CONFIGURE CONNECTOR ---
   if (draft) {
     const runtime = statusData?.connectors[draft.id];
     const st = statusMeta(draft, runtime);
-    const filteredTools = draft.discoveredTools.filter((t) => {
-      const q = toolSearch.trim().toLowerCase();
-      if (!q) return true;
-      return t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q);
-    });
-    // Cross-connector per-agent tool budget advisory (soft limit: 25 active external tools per agent)
-    const effectiveConnectors = [
-      ...connectors.filter((c) => c.id !== draft.id),
-      draft,
-    ].filter((c) => c.enabled);
-    const overBudgetActors: Array<{ name: string; total: number }> = [];
-    const targetActors: ActorId[] =
-      draft.agentScopeMode === 'all' ? ALL_ACTORS : draft.scopedActors;
-    for (const actorId of targetActors) {
-      const totalForActor = effectiveConnectors.reduce((sum, c) => {
-        const applies = c.agentScopeMode === 'all' || c.scopedActors.includes(actorId);
-        return applies ? sum + c.allowedTools.length : sum;
-      }, 0);
-      if (totalForActor > MCP_VALIDATION_LIMITS.softActiveToolBudgetPerAgent) {
-        overBudgetActors.push({ name: ACTOR_ROSTER[actorId].name, total: totalForActor });
-      }
-    }
-    const maxOverBudgetCount = overBudgetActors.reduce((m, a) => Math.max(m, a.total), 0);
-    const activeToolBudgetWarning = overBudgetActors.length > 0;
 
     return (
       <div>
@@ -746,9 +606,7 @@ export function McpConnectorsPanel({
               maxLength={MCP_VALIDATION_LIMITS.urlMax}
               placeholder="https://mcp.example.com/mcp"
               value={draft.url}
-              onChange={(e) =>
-                setDraft((prev) => (prev ? { ...prev, url: e.target.value } : prev))
-              }
+              onChange={(e) => setDraft((prev) => (prev ? { ...prev, url: e.target.value } : prev))}
               className="w-full px-3 py-2 text-[13px] font-mono text-[#111318] bg-white border border-[#D1D5DB] rounded-sm focus:outline-none focus:border-[#1D4ED8]"
             />
             <p className="mt-1 text-[12px] text-[#6B7280]">
@@ -758,531 +616,48 @@ export function McpConnectorsPanel({
         </div>
 
         {/* Section 2: Authentication */}
-        <div className="py-5 border-b border-[#E2E5E9]">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <div className="text-[13.5px] font-medium text-[#111318]">Authentication</div>
-              <p className="text-[12px] text-[#6B7280] mt-0.5">
-                Credentials are stored strictly server-side ({statusData?.vaultPersistence === 'encrypted_vault' ? 'AES-256-GCM encrypted vault' : 'session-only server memory'}) and never saved in Firestore.
-              </p>
-            </div>
-          </div>
+        <McpAuthSection
+          draft={draft}
+          runtime={runtime}
+          statusData={statusData}
+          bearerInput={bearerInput}
+          headerRows={headerRows}
+          showAdvancedOAuth={showAdvancedOAuth}
+          oauthClientSecretInput={oauthClientSecretInput}
+          authBusy={authBusy}
+          copiedField={copiedField}
+          onChangeDraft={setDraft}
+          onChangeBearerInput={setBearerInput}
+          onChangeHeaderRows={setHeaderRows}
+          onToggleAdvancedOAuth={() => setShowAdvancedOAuth((p) => !p)}
+          onChangeOAuthClientSecret={setOauthClientSecretInput}
+          onCopyText={copyText}
+          onOAuthConnect={handleOAuthConnect}
+          onSaveCredentials={handleSaveCredentials}
+          onClearCredentials={handleClearCredentials}
+        />
 
-          <div className="mt-3 flex flex-wrap gap-1.5" role="radiogroup" aria-label="Authentication mode">
-            {(['oauth', 'bearer', 'headers', 'none'] as McpAuthType[]).map((mode) => {
-              const active = draft.authType === mode;
-              return (
-                <button
-                  key={mode}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  onClick={() =>
-                    setDraft((prev) => (prev ? { ...prev, authType: mode } : prev))
-                  }
-                  className={`px-3 py-1.5 text-[12.5px] font-medium rounded-sm border transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-[#111318] text-white border-[#111318]'
-                      : 'bg-white text-[#4B5563] border-[#D1D5DB] hover:border-[#111318]'
-                  }`}
-                >
-                  {authModeLabel(mode)}
-                </button>
-              );
-            })}
-          </div>
-
-          {draft.authType === 'oauth' && (
-            <div className="mt-4 space-y-3 rounded-md border border-[#E2E5E9] bg-[#F9FAFB] p-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="text-[13px] font-medium text-[#111318] flex items-center gap-1.5">
-                    <KeyRound className="w-3.5 h-3.5 text-[#1D4ED8]" />
-                    OAuth 2.1 Authorization (PKCE S256 · CIMD / DCR)
-                  </div>
-                  <p className="text-[12px] text-[#6B7280] mt-0.5">
-                    {runtime?.state === 'connected'
-                      ? `Authorized${runtime.hasRefreshToken ? ' · auto-refresh enabled' : ''}${runtime.grantedScope ? ` · scopes: ${runtime.grantedScope}` : ''}`
-                      : runtime?.state === 'step_up_required'
-                        ? `Additional scope required: ${runtime.requiredScope || 'upgrade'}`
-                        : 'Discovers RFC 9728 / 8414 metadata automatically and opens a provider consent popup.'}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    disabled={authBusy}
-                    onClick={() => handleOAuthConnect(runtime?.requiredScope)}
-                    className="px-3 py-1.5 text-[12.5px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-sm transition-colors disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                  >
-                    {authBusy
-                      ? 'Authorizing…'
-                      : runtime?.state === 'step_up_required'
-                        ? 'Authorize Additional Scope'
-                        : runtime?.state === 'connected'
-                          ? 'Reconnect'
-                          : 'Connect via OAuth'}
-                  </button>
-                  {runtime?.hasCredential && (
-                    <button
-                      type="button"
-                      disabled={authBusy}
-                      onClick={handleClearCredentials}
-                      className="px-2.5 py-1.5 text-[12.5px] text-[#6B7280] hover:text-[#DC2626] border border-[#D1D5DB] bg-white rounded-sm cursor-pointer"
-                    >
-                      Disconnect
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {statusData && (
-                <div className="pt-2 border-t border-[#E2E5E9] space-y-1.5 text-[11.5px]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#6B7280]">Redirect Callback URL</span>
-                    <button
-                      type="button"
-                      onClick={() => copyText('callback', statusData.callbackUrl)}
-                      className="inline-flex items-center gap-1 font-mono text-[#111318] hover:text-[#1D4ED8] truncate max-w-[340px] cursor-pointer"
-                      title={statusData.callbackUrl}
-                    >
-                      <span className="truncate">{statusData.callbackUrl}</span>
-                      {copiedField === 'callback' ? (
-                        <Check className="w-3 h-3 text-[#16A34A] shrink-0" />
-                      ) : (
-                        <Copy className="w-3 h-3 text-[#9CA3AF] shrink-0" />
-                      )}
-                    </button>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#6B7280]">CIMD Client Metadata URL</span>
-                    <button
-                      type="button"
-                      onClick={() => copyText('cimd', statusData.clientMetadataUrl)}
-                      className="inline-flex items-center gap-1 font-mono text-[#111318] hover:text-[#1D4ED8] truncate max-w-[340px] cursor-pointer"
-                      title={statusData.clientMetadataUrl}
-                    >
-                      <span className="truncate">{statusData.clientMetadataUrl}</span>
-                      {copiedField === 'cimd' ? (
-                        <Check className="w-3 h-3 text-[#16A34A] shrink-0" />
-                      ) : (
-                        <Copy className="w-3 h-3 text-[#9CA3AF] shrink-0" />
-                      )}
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setShowAdvancedOAuth((p) => !p)}
-                className="inline-flex items-center gap-1 text-[12px] font-medium text-[#4B5563] hover:text-[#111318] cursor-pointer"
-              >
-                {showAdvancedOAuth ? (
-                  <ChevronDown className="w-3.5 h-3.5" />
-                ) : (
-                  <ChevronRight className="w-3.5 h-3.5" />
-                )}
-                Advanced / Pre-registered OAuth app
-              </button>
-
-              {showAdvancedOAuth && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                  <div>
-                    <label className="block text-[12px] font-medium text-[#374151] mb-1">
-                      Client ID (optional)
-                    </label>
-                    <input
-                      type="text"
-                      maxLength={MCP_VALIDATION_LIMITS.clientIdMax}
-                      placeholder="Leave blank for CIMD / DCR"
-                      value={draft.oauthClientId}
-                      onChange={(e) =>
-                        setDraft((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                oauthClientId: e.target.value,
-                                oauthRegistrationMode: e.target.value.trim() ? 'manual' : 'none',
-                              }
-                            : prev,
-                        )
-                      }
-                      className="w-full px-2.5 py-1.5 text-[12.5px] font-mono bg-white border border-[#D1D5DB] rounded-sm focus:outline-none focus:border-[#1D4ED8]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[12px] font-medium text-[#374151] mb-1">
-                      Client Secret (write-only, optional)
-                    </label>
-                    <input
-                      type="password"
-                      placeholder="Only for confidential clients"
-                      value={oauthClientSecretInput}
-                      onChange={(e) => setOauthClientSecretInput(e.target.value)}
-                      className="w-full px-2.5 py-1.5 text-[12.5px] font-mono bg-white border border-[#D1D5DB] rounded-sm focus:outline-none focus:border-[#1D4ED8]"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-[12px] font-medium text-[#374151] mb-1">
-                      Requested Scopes (space-separated, optional)
-                    </label>
-                    <input
-                      type="text"
-                      maxLength={MCP_VALIDATION_LIMITS.scopeMax}
-                      placeholder="Auto-discovered from server metadata if blank"
-                      value={draft.oauthScope}
-                      onChange={(e) =>
-                        setDraft((prev) =>
-                          prev ? { ...prev, oauthScope: e.target.value } : prev,
-                        )
-                      }
-                      className="w-full px-2.5 py-1.5 text-[12.5px] font-mono bg-white border border-[#D1D5DB] rounded-sm focus:outline-none focus:border-[#1D4ED8]"
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {draft.authType === 'bearer' && (
-            <div className="mt-4 rounded-md border border-[#E2E5E9] bg-[#F9FAFB] p-3.5 space-y-2.5">
-              {runtime?.hasCredential && (
-                <div className="flex items-center justify-between text-[12.5px]">
-                  <span className="text-[#16A34A] font-medium">
-                    Token stored securely ({runtime.credentialHint || 'configured'})
-                  </span>
-                  <button
-                    type="button"
-                    disabled={authBusy}
-                    onClick={handleClearCredentials}
-                    className="text-[#6B7280] hover:text-[#DC2626] cursor-pointer"
-                  >
-                    Clear token
-                  </button>
-                </div>
-              )}
-              <div className="flex items-center gap-2">
-                <input
-                  type="password"
-                  autoComplete="off"
-                  placeholder={
-                    runtime?.hasCredential
-                      ? 'Paste a new Bearer token to replace'
-                      : 'Paste remote MCP Bearer token (write-only)'
-                  }
-                  value={bearerInput}
-                  onChange={(e) => setBearerInput(e.target.value)}
-                  className="flex-1 px-3 py-1.5 text-[13px] font-mono bg-white border border-[#D1D5DB] rounded-sm focus:outline-none focus:border-[#1D4ED8]"
-                />
-                <button
-                  type="button"
-                  disabled={authBusy || !bearerInput.trim()}
-                  onClick={handleSaveCredentials}
-                  className="px-3 py-1.5 text-[12.5px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-sm disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                >
-                  {authBusy ? 'Saving…' : 'Save token'}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {draft.authType === 'headers' && (
-            <div className="mt-4 rounded-md border border-[#E2E5E9] bg-[#F9FAFB] p-3.5 space-y-2.5">
-              {runtime?.hasCredential && runtime.headerNames && runtime.headerNames.length > 0 && (
-                <div className="flex items-center justify-between text-[12.5px]">
-                  <span className="text-[#16A34A] font-medium">
-                    Configured headers: <span className="font-mono">{runtime.headerNames.join(', ')}</span>
-                  </span>
-                  <button
-                    type="button"
-                    disabled={authBusy}
-                    onClick={handleClearCredentials}
-                    className="text-[#6B7280] hover:text-[#DC2626] cursor-pointer"
-                  >
-                    Clear headers
-                  </button>
-                </div>
-              )}
-              {headerRows.map((row, idx) => (
-                <div key={idx} className="grid grid-cols-[1fr_1.4fr_auto] gap-2">
-                  <input
-                    type="text"
-                    placeholder="Header-Name"
-                    value={row.key}
-                    onChange={(e) =>
-                      setHeaderRows((prev) =>
-                        prev.map((r, i) => (i === idx ? { ...r, key: e.target.value } : r)),
-                      )
-                    }
-                    className="px-2.5 py-1.5 text-[12.5px] font-mono bg-white border border-[#D1D5DB] rounded-sm focus:outline-none focus:border-[#1D4ED8]"
-                  />
-                  <input
-                    type="password"
-                    autoComplete="off"
-                    placeholder="Secret value (write-only)"
-                    value={row.value}
-                    onChange={(e) =>
-                      setHeaderRows((prev) =>
-                        prev.map((r, i) => (i === idx ? { ...r, value: e.target.value } : r)),
-                      )
-                    }
-                    className="px-2.5 py-1.5 text-[12.5px] font-mono bg-white border border-[#D1D5DB] rounded-sm focus:outline-none focus:border-[#1D4ED8]"
-                  />
-                  <button
-                    type="button"
-                    aria-label="Remove header row"
-                    onClick={() =>
-                      setHeaderRows((prev) =>
-                        prev.length > 1 ? prev.filter((_, i) => i !== idx) : [{ key: '', value: '' }],
-                      )
-                    }
-                    className="px-2 text-[#9CA3AF] hover:text-[#DC2626] cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
-              <div className="flex items-center justify-between pt-1">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setHeaderRows((prev) =>
-                      prev.length < MCP_VALIDATION_LIMITS.maxHeaderNames
-                        ? [...prev, { key: '', value: '' }]
-                        : prev,
-                    )
-                  }
-                  className="text-[12px] font-medium text-[#1D4ED8] hover:underline cursor-pointer"
-                >
-                  + Add header
-                </button>
-                <button
-                  type="button"
-                  disabled={authBusy}
-                  onClick={handleSaveCredentials}
-                  className="px-3 py-1.5 text-[12.5px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-sm disabled:opacity-50 cursor-pointer"
-                >
-                  {authBusy ? 'Saving…' : 'Save headers'}
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Section 3: Tool Discovery, Schema Pinning & Allowlist */}
-        <div className="py-5 border-b border-[#E2E5E9]">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <div className="text-[13.5px] font-medium text-[#111318]">
-                Tool Allowlist & SHA-256 Schema Pinning
-              </div>
-              <p className="text-[12px] text-[#6B7280] mt-0.5">
-                Only checked tools are exposed to agents. Every allowlisted tool is cryptographically
-                pinned so silent remote schema changes are quarantined automatically.
-              </p>
-            </div>
-            <button
-              type="button"
-              disabled={discovering || !draft.url.trim().startsWith('https://')}
-              onClick={() => runDiscovery(draft)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12.5px] font-medium text-[#111318] bg-white border border-[#D1D5DB] hover:border-[#111318] rounded-sm disabled:opacity-50 whitespace-nowrap cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${discovering ? 'animate-spin' : ''}`} />
-              {discovering ? 'Discovering…' : 'Test & Discover Tools'}
-            </button>
-          </div>
-
-          {(draft.negotiatedProtocolVersion || draft.serverName || lastLatencyMs !== null) && (
-            <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] font-mono tabular-nums text-[#4B5563] border-y border-[#E2E5E9] py-2">
-              {draft.serverName && (
-                <span>
-                  Server: <strong className="text-[#111318] font-medium">{draft.serverName}</strong>
-                  {draft.serverVersion ? ` v${draft.serverVersion}` : ''}
-                </span>
-              )}
-              {draft.negotiatedProtocolVersion && (
-                <span>Protocol: {draft.negotiatedProtocolVersion}</span>
-              )}
-              {lastLatencyMs !== null && <span>Latency: {lastLatencyMs}ms</span>}
-              <span>
-                Allowlisted: {draft.allowedTools.length}/{draft.discoveredTools.length}
-              </span>
-            </div>
-          )}
-
-          {activeToolBudgetWarning && (
-            <div className="mt-3 flex items-start gap-2 rounded-md border border-[#D97706]/40 bg-[#FFFBEB] px-3 py-2 text-[12px] text-[#92400E]">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>
-                {overBudgetActors.map((a) => `${a.name} (${a.total})`).join(', ')} will have up to{' '}
-                {maxOverBudgetCount} active external tools across enabled connectors. Keeping active
-                MCP tools under {MCP_VALIDATION_LIMITS.softActiveToolBudgetPerAgent} per agent
-                preserves crisp tool selection accuracy and lower latency.
-              </span>
-            </div>
-          )}
-
-          {draft.discoveredTools.length === 0 ? (
-            <div className="mt-3 rounded-md border border-dashed border-[#D1D5DB] bg-[#F9FAFB] px-4 py-6 text-center">
-              <p className="text-[13px] text-[#4B5563]">
-                No tools discovered yet. Run <strong>Test & Discover Tools</strong> to fetch the
-                server’s tool catalog and pin schemas.
-              </p>
-            </div>
-          ) : (
-            <div className="mt-3">
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-                <div className="relative flex-1 min-w-[180px]">
-                  <Search className="w-3.5 h-3.5 text-[#9CA3AF] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={toolSearch}
-                    onChange={(e) => setToolSearch(e.target.value)}
-                    placeholder="Filter tools by name or description…"
-                    className="w-full h-8 pl-8 pr-2.5 text-[12.5px] bg-white border border-[#D1D5DB] rounded-sm focus:outline-none focus:border-[#1D4ED8]"
-                  />
-                </div>
-                <div className="flex items-center gap-2 text-[12px]">
-                  <button
-                    type="button"
-                    onClick={() => applyBulkTools('read')}
-                    className="text-[#1D4ED8] hover:underline cursor-pointer"
-                  >
-                    Allow Read-Only
-                  </button>
-                  <span className="text-[#D1D5DB]">·</span>
-                  <button
-                    type="button"
-                    onClick={() => applyBulkTools('all')}
-                    className="text-[#4B5563] hover:text-[#111318] cursor-pointer"
-                  >
-                    Select All
-                  </button>
-                  <span className="text-[#D1D5DB]">·</span>
-                  <button
-                    type="button"
-                    onClick={() => applyBulkTools('none')}
-                    className="text-[#4B5563] hover:text-[#111318] cursor-pointer"
-                  >
-                    Clear
-                  </button>
-                </div>
-              </div>
-
-              <div className="border border-[#E2E5E9] rounded-md divide-y divide-[#E2E5E9] max-h-[280px] overflow-y-auto kanban-scroll bg-white">
-                {filteredTools.map((tool) => {
-                  const checked = draft.allowedTools.includes(tool.name);
-                  const extra = liveExtras[tool.name];
-                  const drifted =
-                    extra?.driftedFromPin ||
-                    Boolean(
-                      draft.pinnedHashes[tool.name] &&
-                        tool.schemaHash &&
-                        draft.pinnedHashes[tool.name] !== tool.schemaHash,
-                    );
-                  const expanded = expandedToolName === tool.name;
-                  const riskColor =
-                    tool.riskClass === 'destructive'
-                      ? 'text-[#DC2626]'
-                      : tool.riskClass === 'write'
-                        ? 'text-[#D97706]'
-                        : 'text-[#16A34A]';
-
-                  return (
-                    <div key={tool.name} className="px-3 py-2">
-                      <div className="flex items-start gap-2.5">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          aria-label={`Allow tool ${tool.name}`}
-                          onChange={() => toggleToolAllowed(tool.name, tool.schemaHash)}
-                          className="mt-1 h-4 w-4 rounded border-[#D1D5DB] text-[#1D4ED8] cursor-pointer"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedToolName(expanded ? null : tool.name)
-                          }
-                          className="flex-1 min-w-0 text-left cursor-pointer"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono text-[12.5px] font-medium text-[#111318] truncate">
-                              {tool.name}
-                            </span>
-                            <div className="flex items-center gap-2 shrink-0 text-[11.5px]">
-                              {drifted && (
-                                <span className="font-medium text-[#D97706]">
-                                  Changed — Review
-                                </span>
-                              )}
-                              <span className={`font-medium capitalize ${riskColor}`}>
-                                {tool.riskClass}
-                              </span>
-                            </div>
-                          </div>
-                          {tool.description && (
-                            <p className="text-[12px] text-[#6B7280] line-clamp-1 mt-0.5">
-                              {tool.description}
-                            </p>
-                          )}
-                        </button>
-                      </div>
-
-                      {expanded && (
-                        <div className="mt-2 ml-6 rounded border border-[#E2E5E9] bg-[#F9FAFB] p-2.5 text-[11.5px] space-y-1.5">
-                          {drifted && extra?.previousDescription !== undefined && extra.previousDescription !== (extra.rawDescription || tool.description) ? (
-                            <div className="space-y-1.5 rounded border border-[#D97706]/35 bg-[#FFFBEB]/70 p-2">
-                              <div className="font-medium text-[#92400E]">
-                                Schema drift detected — review changes before re-pinning
-                              </div>
-                              <div>
-                                <div className="text-[11px] font-medium text-[#6B7280]">Previous approved description</div>
-                                <div className="text-[#4B5563] line-through whitespace-pre-wrap">
-                                  {extra.previousDescription || '(none)'}
-                                </div>
-                              </div>
-                              <div>
-                                <div className="text-[11px] font-medium text-[#92400E]">New remote description</div>
-                                <div className="text-[#111318] whitespace-pre-wrap">
-                                  {extra.rawDescription || tool.description || '(none)'}
-                                </div>
-                              </div>
-                            </div>
-                          ) : (
-                            <div>
-                              <span className="font-medium text-[#374151]">Verbatim description: </span>
-                              <span className="text-[#111318] whitespace-pre-wrap">
-                                {extra?.rawDescription || tool.description || '(none)'}
-                              </span>
-                            </div>
-                          )}
-                          <div className="font-mono text-[#6B7280]">
-                            SHA-256 Pin: {tool.schemaHash ? tool.schemaHash.slice(0, 24) : 'n/a'}…
-                            {drifted && (extra?.previousHash || draft.pinnedHashes[tool.name]) && (
-                              <span className="text-[#D97706] ml-2">
-                                (was {(extra?.previousHash || draft.pinnedHashes[tool.name]).slice(0, 12)}…)
-                              </span>
-                            )}
-                          </div>
-                          {extra?.inputSchema && (
-                            <pre className="max-h-32 overflow-auto rounded bg-white p-2 border border-[#E2E5E9] font-mono text-[11px] text-[#111318]">
-                              {JSON.stringify(extra.inputSchema, null, 2)}
-                            </pre>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-        </div>
+        {/* Section 3: Tool Allowlist & Schema Pinning */}
+        <McpToolAllowlistSection
+          draft={draft}
+          connectors={connectors}
+          discovering={discovering}
+          lastLatencyMs={lastLatencyMs}
+          liveExtras={liveExtras}
+          toolSearch={toolSearch}
+          expandedToolName={expandedToolName}
+          onRunDiscovery={runDiscovery}
+          onChangeToolSearch={setToolSearch}
+          onToggleExpandTool={setExpandedToolName}
+          onToggleToolAllowed={toggleToolAllowed}
+          onApplyBulkTools={applyBulkTools}
+        />
 
         {/* Section 4: Write-Action Guardrail Policy */}
         <div className="py-5 border-b border-[#E2E5E9]">
-          <div className="text-[13.5px] font-medium text-[#111318]">Write-action guardrail policy</div>
+          <div className="text-[13.5px] font-medium text-[#111318]">
+            Write-action guardrail policy
+          </div>
           <p className="text-[12px] text-[#6B7280] mt-0.5">
             Controls how agents invoke allowlisted tools classified as Write or Destructive.
           </p>
@@ -1476,204 +851,20 @@ export function McpConnectorsPanel({
     );
   }
 
-  // --- MAIN LIST VIEW ---
   return (
-    <div>
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0">
-          <h3 className="font-display text-[16px] font-semibold text-[#111318]">
-            Online MCP Connectors
-          </h3>
-          <p className="mt-1 text-[13px] text-[#6B7280]">
-            Connect remote Streamable HTTP MCP servers with OAuth 2.1, per-agent scoping, SHA-256
-            schema pinning, and write-action guardrails.
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={() => openNewConnector()}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-[13px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          Add Connector
-        </button>
-      </div>
-
-      {statusData?.vaultPersistence === 'session_memory' && connectors.some((c) => c.authType !== 'none') && (
-        <div className="mt-4 rounded-md border border-[#E2E5E9] bg-[#F9FAFB] px-3.5 py-2.5 text-[12px] text-[#4B5563]">
-          Session-scoped credentials active — configure <span className="font-mono text-[#111318]">MCP_CREDENTIAL_KEY</span> in
-          Settings &gt; Secrets to persist encrypted OAuth &amp; Bearer tokens across server restarts.
-        </div>
-      )}
-
-      {statusError && (
-        <p role="alert" className="mt-3 text-[12.5px] text-[#DC2626]">
-          {statusError}
-        </p>
-      )}
-
-      {/* Search & Filter when 4+ connectors exist */}
-      {connectors.length >= 4 && (
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-2.5">
-          <div className="relative flex-1 min-w-[200px]">
-            <Search className="w-3.5 h-3.5 text-[#9CA3AF] absolute left-2.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search connectors, endpoints, or tools…"
-              className="w-full h-8 pl-8 pr-3 text-[12.5px] bg-white border border-[#D1D5DB] rounded-sm focus:outline-none focus:border-[#1D4ED8]"
-            />
-          </div>
-          <div className="flex items-center gap-1">
-            {(
-              [
-                { id: 'all', label: 'All' },
-                { id: 'active', label: 'Active' },
-                { id: 'attention', label: 'Action Needed' },
-              ] as Array<{ id: FilterMode; label: string }>
-            ).map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => setFilterMode(f.id)}
-                className={`px-2.5 py-1 text-[12px] font-medium rounded-sm border transition-colors cursor-pointer ${
-                  filterMode === f.id
-                    ? 'bg-[#111318] text-white border-[#111318]'
-                    : 'bg-white text-[#4B5563] border-[#E2E5E9] hover:border-[#9CA3AF]'
-                }`}
-              >
-                {f.label}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Loading State */}
-      {loadingStatus && connectors.length > 0 && !statusData ? (
-        <div className="mt-5 divide-y divide-[#E2E5E9] border-t border-[#E2E5E9]">
-          {connectors.map((c) => (
-            <div key={c.id} className="h-[60px] flex items-center justify-between gap-4 animate-pulse">
-              <div className="space-y-1.5">
-                <div className="h-3.5 w-36 bg-[#E5E7EB] rounded" />
-                <div className="h-3 w-52 bg-[#F3F4F6] rounded" />
-              </div>
-              <div className="h-6 w-11 bg-[#E5E7EB] rounded-full" />
-            </div>
-          ))}
-        </div>
-      ) : connectors.length === 0 ? (
-        /* Empty State */
-        <div className="mt-6 rounded-lg border border-[#E2E5E9] bg-[#F9FAFB] p-6 text-center">
-          <div className="mx-auto w-10 h-10 rounded-full bg-white border border-[#E2E5E9] flex items-center justify-center">
-            <Plug className="w-5 h-5 text-[#1D4ED8]" />
-          </div>
-          <h4 className="mt-3 text-[14.5px] font-semibold text-[#111318]">
-            No MCP connectors configured
-          </h4>
-          <p className="mt-1 text-[13px] text-[#6B7280] max-w-[44ch] mx-auto">
-            Give Elena and your specialists live access to external tools over Streamable HTTP —
-            starting with a preset or any HTTPS endpoint.
-          </p>
-          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-            {MCP_PRESETS.map((preset) => (
-              <button
-                key={preset.id}
-                type="button"
-                onClick={() => openNewConnector(preset)}
-                className="px-3 py-1.5 text-[12.5px] font-medium text-[#111318] bg-white hover:bg-[#F3F4F6] border border-[#D1D5DB] rounded-sm transition-colors cursor-pointer"
-              >
-                {preset.label}
-              </button>
-            ))}
-          </div>
-          <button
-            type="button"
-            onClick={() => openNewConnector()}
-            className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 text-[13px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-sm transition-colors cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            Add First Connector
-          </button>
-        </div>
-      ) : (
-        /* Populated State */
-        <div className="mt-5 border-t border-[#E2E5E9] divide-y divide-[#E2E5E9]">
-          {filteredConnectors.length === 0 ? (
-            <p className="py-8 text-center text-[13px] text-[#6B7280]">
-              No connectors match your filter.
-            </p>
-          ) : (
-            filteredConnectors.map((connector) => {
-              const runtime = statusData?.connectors[connector.id];
-              const meta = statusMeta(connector, runtime);
-              return (
-                <div
-                  key={connector.id}
-                  className="py-3.5 flex items-center justify-between gap-4 hover:bg-[#F9FAFB] -mx-2 px-2 rounded-md transition-colors"
-                >
-                  <button
-                    type="button"
-                    onClick={() => openEditConnector(connector)}
-                    className="flex-1 min-w-0 text-left cursor-pointer"
-                  >
-                    <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-                      <span className="text-[14px] font-semibold text-[#111318]">
-                        {connector.name}
-                      </span>
-                      <span className="text-[12px] text-[#6B7280]">
-                        {authModeLabel(connector.authType)}
-                      </span>
-                      <span className={`text-[12px] font-medium ${meta.colorClass}`}>
-                        · {meta.label}
-                      </span>
-                    </div>
-                    <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[12px] text-[#6B7280]">
-                      <span className="font-mono truncate max-w-[260px]">
-                        {formatHost(connector.url)}
-                      </span>
-                      <span className="font-mono tabular-nums">
-                        {connector.allowedTools.length}/{connector.discoveredTools.length} tools
-                      </span>
-                      <span>{scopeSummary(connector)}</span>
-                    </div>
-                  </button>
-
-                  <div className="flex items-center gap-3 shrink-0">
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={connector.enabled}
-                      aria-label={`Enable ${connector.name} workspace-wide`}
-                      onClick={() => void onToggleConnectorEnabled(connector.id, !connector.enabled)}
-                      className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border transition-colors cursor-pointer ${
-                        connector.enabled
-                          ? 'bg-[#1D4ED8] border-[#1D4ED8]'
-                          : 'bg-[#E5E7EB] border-[#D1D5DB]'
-                      }`}
-                    >
-                      <span
-                        className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform ${
-                          connector.enabled ? 'translate-x-4' : 'translate-x-0'
-                        }`}
-                      />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openEditConnector(connector)}
-                      aria-label={`Configure ${connector.name}`}
-                      className="p-1 text-[#6B7280] hover:text-[#111318] cursor-pointer"
-                    >
-                      <ChevronRight className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              );
-            })
-          )}
-        </div>
-      )}
-    </div>
+    <McpConnectorListView
+      connectors={connectors}
+      filteredConnectors={filteredConnectors}
+      statusData={statusData}
+      loadingStatus={loadingStatus}
+      statusError={statusError}
+      searchQuery={searchQuery}
+      filterMode={filterMode}
+      onChangeSearch={setSearchQuery}
+      onChangeFilter={setFilterMode}
+      onOpenNew={openNewConnector}
+      onOpenEdit={openEditConnector}
+      onToggleEnabled={onToggleConnectorEnabled}
+    />
   );
 }

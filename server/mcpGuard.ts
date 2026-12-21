@@ -43,6 +43,7 @@ const WRITE_NAME_RE =
 export function stripInvisibleUnicode(text: string): string {
   if (!text) return '';
   return text
+    // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
     .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '')
     .replace(/[\u{E0000}-\u{E007F}]/gu, '');

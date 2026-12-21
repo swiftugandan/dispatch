@@ -1,0 +1,541 @@
+import type { ColumnId, WorkerActorId } from '../../shared/types';
+
+export const EASE_STUDIO: [number, number, number, number] = [0.22, 1, 0.36, 1];
+
+export interface PreviewCard {
+  id: string;
+  code: string;
+  title: string;
+  column: ColumnId;
+  assignee: WorkerActorId;
+  priority: 'High' | 'Medium' | 'Low';
+  statusLine: string;
+  elenaNote: string;
+  deliverableLabel: string;
+  deliverableLines: string[];
+  mcpApproval?: {
+    connector: string;
+    tool: string;
+    digest: string;
+    payloadPreview: string;
+  };
+}
+
+export interface PreviewScenario {
+  id: string;
+  label: string;
+  summary: string;
+  elenaDirective: string;
+  defaultCardId: string;
+  cards: PreviewCard[];
+}
+
+export const PREVIEW_SCENARIOS: PreviewScenario[] = [
+  {
+    id: 'research',
+    label: 'Research brief',
+    summary: 'Live web synthesis · 5 lanes active',
+    elenaDirective:
+      'Sora is pulling primary pricing and SLA docs across four vendors; Nadia will audit citations before sign-off.',
+    defaultCardId: 'dsp-104',
+    cards: [
+      {
+        id: 'dsp-101',
+        code: 'DSP-101',
+        title: 'Collect customer interview notes',
+        column: 'backlog',
+        assignee: 'sora',
+        priority: 'Low',
+        statusLine: 'Queued for triage',
+        elenaNote: 'Hold until the competitive matrix locks so interview questions stay targeted.',
+        deliverableLabel: 'Intake brief',
+        deliverableLines: [
+          'Scope: 6 enterprise support leads',
+          'Focus: onboarding friction & connector permissions',
+        ],
+      },
+      {
+        id: 'dsp-102',
+        code: 'DSP-102',
+        title: 'Outline Q3 rollout milestones',
+        column: 'assigned',
+        assignee: 'marcus',
+        priority: 'Medium',
+        statusLine: 'Scoped by Elena',
+        elenaNote: 'Waiting on Sora’s benchmark numbers before sequencing Phase 2 capacity.',
+        deliverableLabel: 'Acceptance criteria',
+        deliverableLines: [
+          'Dependencies mapped across auth, sandbox, and billing',
+          'Risk register with concrete mitigations',
+        ],
+      },
+      {
+        id: 'dsp-104',
+        code: 'DSP-104',
+        title: 'Benchmark managed vector databases',
+        column: 'in_progress',
+        assignee: 'sora',
+        priority: 'High',
+        statusLine: 'Reading 4 primary sources',
+        elenaNote:
+          'Compare p99 tail latency, cold-start behavior, and SOC 2 posture with direct citations.',
+        deliverableLabel: 'Live synthesis excerpt',
+        deliverableLines: [
+          '1. Hybrid index cold-start measured at 180 ms–420 ms across regions',
+          '2. Per-tenant namespace isolation verified in vendor security whitepapers',
+          '3. Cost curve modeled for 5M embeddings @ 1,536 dims',
+        ],
+      },
+      {
+        id: 'dsp-103',
+        code: 'DSP-103',
+        title: 'Verify citation accuracy & pricing',
+        column: 'in_review',
+        assignee: 'nadia',
+        priority: 'High',
+        statusLine: 'Handoff to Elena',
+        elenaNote: 'Confirm every price tier matches current public billing pages with dates.',
+        deliverableLabel: 'Audit checklist',
+        deliverableLines: [
+          'All 4 pricing citations checked against current docs',
+          'Flagged one outdated egress assumption — revised cleanly',
+        ],
+      },
+      {
+        id: 'dsp-099',
+        code: 'DSP-099',
+        title: 'Define evaluation rubric',
+        column: 'done',
+        assignee: 'marcus',
+        priority: 'Medium',
+        statusLine: 'Approved by Elena',
+        elenaNote: 'Weighted latency (40%), operational complexity (35%), and total cost (25%).',
+        deliverableLabel: 'Approved artifact',
+        deliverableLines: [
+          'Scoring rubric exported as evaluation-rubric.md',
+          'Referenced automatically by DSP-104 and DSP-103',
+        ],
+      },
+    ],
+  },
+  {
+    id: 'architecture',
+    label: 'System spec',
+    summary: 'Schema & RFC review · Marcus leading',
+    elenaDirective:
+      'Marcus drafted the event schema and failure boundaries; Nadia is checking idempotency edge cases.',
+    defaultCardId: 'dsp-208',
+    cards: [
+      {
+        id: 'dsp-205',
+        code: 'DSP-205',
+        title: 'Document client SDK retry headers',
+        column: 'backlog',
+        assignee: 'devon',
+        priority: 'Low',
+        statusLine: 'Queued after RFC',
+        elenaNote: 'Starts immediately after DSP-208 is approved.',
+        deliverableLabel: 'Planned deliverable',
+        deliverableLines: [
+          'TypeScript retry wrapper with jittered exponential backoff',
+          'Error taxonomy aligned to HTTP 429 & 503',
+        ],
+      },
+      {
+        id: 'dsp-206',
+        code: 'DSP-206',
+        title: 'Review webhook signature rotation',
+        column: 'assigned',
+        assignee: 'nadia',
+        priority: 'High',
+        statusLine: 'Assigned by Elena',
+        elenaNote: 'Check dual-key grace window during zero-downtime secret rotation.',
+        deliverableLabel: 'Review focus',
+        deliverableLines: [
+          'HMAC-SHA256 verification across active and next keys',
+          'Replay window bounded to 300 seconds',
+        ],
+      },
+      {
+        id: 'dsp-208',
+        code: 'DSP-208',
+        title: 'Design idempotent billing ledger RFC',
+        column: 'in_progress',
+        assignee: 'marcus',
+        priority: 'High',
+        statusLine: 'Drafting data model',
+        elenaNote: 'Include double-entry invariants, idempotency keys, and reconciliation queries.',
+        deliverableLabel: 'Architecture spec excerpt',
+        deliverableLines: [
+          'ledger_entries (id, account_id, delta_minor, idempotency_key UNIQUE)',
+          'State transitions enforced via append-only journal + balance snapshot',
+          'Failure recovery: deterministic replay from last committed checkpoint',
+        ],
+      },
+      {
+        id: 'dsp-207',
+        code: 'DSP-207',
+        title: 'Audit ledger failure scenarios',
+        column: 'in_review',
+        assignee: 'nadia',
+        priority: 'High',
+        statusLine: 'Awaiting sign-off',
+        elenaNote: 'Verified partial-commit handling and duplicate webhook delivery.',
+        deliverableLabel: 'Critique summary',
+        deliverableLines: [
+          'Resolved: currency rounding edge case on fractional credits',
+          'Confirmed: strict uniqueness constraint prevents double settlement',
+        ],
+      },
+      {
+        id: 'dsp-201',
+        code: 'DSP-201',
+        title: 'Gather PCI scope constraints',
+        column: 'done',
+        assignee: 'sora',
+        priority: 'Medium',
+        statusLine: 'Approved by Elena',
+        elenaNote: 'Tokenized payment references keep the ledger cleanly out of cardholder scope.',
+        deliverableLabel: 'Approved summary',
+        deliverableLines: [
+          'Zero PAN storage verified across proposed tables',
+          'Linked to RFC appendix A',
+        ],
+      },
+    ],
+  },
+  {
+    id: 'sandbox',
+    label: 'Sandboxed build',
+    summary: 'Isolated task compute · Devon executing',
+    elenaDirective:
+      'Devon is running benchmark scripts inside the card’s isolated workspace and packaging verified artifacts.',
+    defaultCardId: 'dsp-312',
+    cards: [
+      {
+        id: 'dsp-309',
+        code: 'DSP-309',
+        title: 'Publish migration release notes',
+        column: 'backlog',
+        assignee: 'devon',
+        priority: 'Low',
+        statusLine: 'Queued for release',
+        elenaNote: 'Summarize CLI flags and breaking schema deltas once benchmarks pass.',
+        deliverableLabel: 'Release checklist',
+        deliverableLines: [
+          'Before/after latency table generated from verified CSV',
+          'Rollback steps verified in staging',
+        ],
+      },
+      {
+        id: 'dsp-310',
+        code: 'DSP-310',
+        title: 'Review memory profile & edge inputs',
+        column: 'assigned',
+        assignee: 'nadia',
+        priority: 'Medium',
+        statusLine: 'Ready on handoff',
+        elenaNote: 'Test malformed UTF-8 rows and 100k-record streaming batches.',
+        deliverableLabel: 'QA targets',
+        deliverableLines: ['Peak RSS under 128 MB on 100k rows', 'Zero unhandled promise rejections'],
+      },
+      {
+        id: 'dsp-312',
+        code: 'DSP-312',
+        title: 'Build streaming CSV normalizer',
+        column: 'in_progress',
+        assignee: 'devon',
+        priority: 'High',
+        statusLine: 'Running Node & Python tests',
+        elenaNote: 'Verify throughput on 50k fixture rows and attach the passing test log.',
+        deliverableLabel: 'Sandbox terminal output',
+        deliverableLines: [
+          '$ node --test normalize.test.mjs',
+          'pass 18 / 18 · 50,000 rows normalized in 412 ms',
+          'Artifact saved: dist/normalize.mjs (4.2 KB)',
+        ],
+      },
+      {
+        id: 'dsp-311',
+        code: 'DSP-311',
+        title: 'Validate schema parser fixtures',
+        column: 'in_review',
+        assignee: 'nadia',
+        priority: 'High',
+        statusLine: 'Handoff to Elena',
+        elenaNote: 'All 14 boundary fixtures pass with deterministic error codes.',
+        deliverableLabel: 'Verification report',
+        deliverableLines: [
+          'Quoted delimiters and CRLF line endings verified',
+          'No regressions against v1 fixtures',
+        ],
+      },
+      {
+        id: 'dsp-304',
+        code: 'DSP-304',
+        title: 'Generate synthetic fixture dataset',
+        column: 'done',
+        assignee: 'devon',
+        priority: 'Medium',
+        statusLine: 'Approved by Elena',
+        elenaNote: 'Deterministic seed dataset stored in the card workspace.',
+        deliverableLabel: 'Generated files',
+        deliverableLines: [
+          'fixtures/orders_50k.csv · SHA-256 verified',
+          'Available for download in Deliverables tab',
+        ],
+      },
+    ],
+  },
+  {
+    id: 'mcp',
+    label: 'MCP write guard',
+    summary: 'Streamable HTTP MCP · OAuth 2.1 + approval',
+    elenaDirective:
+      'Devon prepared an issue update via the Linear HTTP MCP connector. Dispatch paused the write for your approval.',
+    defaultCardId: 'dsp-419',
+    cards: [
+      {
+        id: 'dsp-415',
+        code: 'DSP-415',
+        title: 'Sync sprint digest to Notion',
+        column: 'backlog',
+        assignee: 'sora',
+        priority: 'Low',
+        statusLine: 'Scoped to Sora only',
+        elenaNote: 'Uses read-only Notion connector until weekly digest is finalized.',
+        deliverableLabel: 'Connector scope',
+        deliverableLines: [
+          'Connector: Notion Workspace (Streamable HTTP)',
+          'Allowed tools: search_pages, fetch_database (read-only)',
+        ],
+      },
+      {
+        id: 'dsp-417',
+        code: 'DSP-417',
+        title: 'Pull open incident tickets',
+        column: 'assigned',
+        assignee: 'sora',
+        priority: 'Medium',
+        statusLine: 'OAuth 2.1 authorized',
+        elenaNote: 'Read tools run automatically; any mutation triggers an inline approval card.',
+        deliverableLabel: 'Tool policy',
+        deliverableLines: [
+          'Auth: OAuth 2.1 PKCE (encrypted token at rest)',
+          'Schema pin: SHA-256 verified on connect',
+        ],
+      },
+      {
+        id: 'dsp-419',
+        code: 'DSP-419',
+        title: 'Create incident follow-up in Linear',
+        column: 'in_progress',
+        assignee: 'devon',
+        priority: 'High',
+        statusLine: 'Awaiting write approval',
+        elenaNote:
+          'External write action paused by Dispatch guardrails. Inspect payload and approve or decline.',
+        deliverableLabel: 'Pending MCP write action',
+        deliverableLines: [
+          'Connector: Linear Cloud (Streamable HTTP)',
+          'Tool: linear.create_issue · Write guardrail active',
+        ],
+        mcpApproval: {
+          connector: 'Linear Cloud MCP',
+          tool: 'create_issue',
+          digest: 'sha256:9f4c…8b12',
+          payloadPreview: '{"team":"Platform","title":"Rotate webhook signing key","priority":1}',
+        },
+      },
+      {
+        id: 'dsp-418',
+        code: 'DSP-418',
+        title: 'Verify connector schema fingerprint',
+        column: 'in_review',
+        assignee: 'nadia',
+        priority: 'High',
+        statusLine: 'Pin matched',
+        elenaNote: 'Confirmed tool definitions match the pinned SHA-256 digest with zero schema drift.',
+        deliverableLabel: 'Security audit',
+        deliverableLines: [
+          'SSRF protection passed (public HTTPS endpoint only)',
+          'Per-agent allowlist restricted to Devon',
+        ],
+      },
+      {
+        id: 'dsp-412',
+        code: 'DSP-412',
+        title: 'Configure Linear OAuth 2.1 connector',
+        column: 'done',
+        assignee: 'marcus',
+        priority: 'Medium',
+        statusLine: 'Approved by Elena',
+        elenaNote: 'Connector registered with PKCE flow and write-confirmation policy enabled.',
+        deliverableLabel: 'Connector summary',
+        deliverableLines: [
+          'Transport: Streamable HTTP (2025-03-26 spec)',
+          'Tools discovered: 14 · Enabled: 4',
+        ],
+      },
+    ],
+  },
+];
+
+export const MODEL_STEPS = [
+  {
+    index: '01',
+    title: 'Brief Elena, never the queue',
+    body: 'Drop cards into Backlog or speak directly with Elena. She clarifies intent, sets priority, writes acceptance criteria, and picks the specialist best suited to own the work.',
+  },
+  {
+    index: '02',
+    title: 'Specialists execute in parallel',
+    body: 'Sora researches live sources, Marcus maps system architecture, Devon writes and runs verified code in an isolated workspace, and Nadia audits deliverables for risk and gaps.',
+  },
+  {
+    index: '03',
+    title: 'Automatic handoffs back to command',
+    body: 'When a specialist finishes or hits a blocker, they report straight back to Elena. She reviews the output, dispatches targeted revisions if needed, and keeps every thread coherent.',
+  },
+];
+
+export const LANE_OWNERSHIP: Record<
+  ColumnId,
+  {
+    owner: string;
+    note: string;
+    trigger: string;
+    handoff: string;
+    widthClass: string;
+  }
+> = {
+  backlog: {
+    owner: 'You & Elena',
+    note: 'Incoming ideas, rough briefs, and unscheduled tasks awaiting triage.',
+    trigger: 'Created from chat or Quick Add',
+    handoff: 'Elena scopes priority and assigns an owner',
+    widthClass: 'w-1/5',
+  },
+  assigned: {
+    owner: 'Elena',
+    note: 'Scoped with priorities, clear acceptance notes, and a named specialist.',
+    trigger: 'Specialist matched to task domain',
+    handoff: 'Dispatched into active execution queue',
+    widthClass: 'w-2/5',
+  },
+  in_progress: {
+    owner: 'Specialists',
+    note: 'Active research, drafting, sandboxed code runs, and guarded MCP tool calls.',
+    trigger: 'Worker actor starts stateful libfx run',
+    handoff: 'Deliverable submitted or paused on approval',
+    widthClass: 'w-3/5',
+  },
+  in_review: {
+    owner: 'Elena & Nadia',
+    note: 'Completed drafts and artifacts audited against acceptance criteria.',
+    trigger: 'Worker reports back to Chief of Staff',
+    handoff: 'Approved to Done or returned with feedback',
+    widthClass: 'w-4/5',
+  },
+  done: {
+    owner: 'Approved',
+    note: 'Closed work with full activity logs, checkpoints, and downloadable files.',
+    trigger: 'Elena confirms acceptance criteria met',
+    handoff: 'Archived on board with exportable artifacts',
+    widthClass: 'w-full',
+  },
+};
+
+export const WORKER_DETAILS: Record<
+  WorkerActorId,
+  {
+    index: string;
+    focus: string;
+    tools: string;
+    boundary: string;
+  }
+> = {
+  sora: {
+    index: '01',
+    focus: 'Web search, primary-source reading, competitive synthesis, and structured research briefs.',
+    tools: 'Web search · Article reader · Scoped MCP reads',
+    boundary: 'Synthesizes sourced evidence and flags unverified claims before handoff.',
+  },
+  marcus: {
+    index: '02',
+    focus: 'System outlines, data models, architectural trade-offs, and technical specifications.',
+    tools: 'RFC drafting · Schema design · Scoped MCP reads',
+    boundary: 'Defines interfaces, constraints, and failure modes before implementation begins.',
+  },
+  devon: {
+    index: '03',
+    focus:
+      'Concrete implementation, copy, scripts, and verified sandbox execution across four runtimes.',
+    tools: 'Python · Node.js · Bun · GCC · Guarded MCP writes',
+    boundary:
+      'Runs tests inside an isolated per-card workspace and pauses external writes for approval.',
+  },
+  nadia: {
+    index: '04',
+    focus: 'Critical review for gaps, clarity, operational risk, edge cases, and acceptance criteria.',
+    tools: 'Deliverable audit · Regression checks · Sign-off notes',
+    boundary: 'Challenges assumptions and ensures every requirement is demonstrably met.',
+  },
+};
+
+export const CAPABILITIES = [
+  {
+    index: '01',
+    id: undefined,
+    title: 'Live web research and article reading',
+    body: 'Specialists search the open web and parse primary documentation directly from the board—attaching verifiable citations and structured briefs straight to the task card.',
+    spec: 'Direct search · Full-page reader · Sourced deliverables',
+  },
+  {
+    index: '02',
+    id: undefined,
+    title: 'Isolated compute workspace per card',
+    body: 'Every task receives its own ephemeral directory with Python, Node.js, Bun, and GCC available on demand. Generated scripts, reports, and data files stay inspectable and downloadable.',
+    spec: 'Per-task sandbox · 4 native runtimes · Artifact downloads',
+  },
+  {
+    index: '03',
+    id: undefined,
+    title: 'Online Streamable HTTP MCP connectors',
+    body: 'Connect remote MCP tools with Bearer auth, custom headers, or OAuth 2.1 PKCE popup authorization. Scope connectors workspace-wide or per specialist, pin discovered schemas with SHA-256 digests, and gate write calls behind an inline approval step.',
+    spec: 'Streamable HTTP · OAuth 2.1 PKCE · SHA-256 schema pinning · Write guardrails',
+  },
+  {
+    index: '04',
+    id: undefined,
+    title: 'Stateful checkpoints, live steering, and prefix caching',
+    body: 'Powered by libfx, every actor maintains resumable execution checkpoints and clean context boundaries. Redirect a running specialist mid-flight without resetting prior reasoning or breaking prompt prefix caches.',
+    spec: 'libfx actor runtime · Mid-run steering · Prefix-cache preservation',
+  },
+  {
+    index: '05',
+    id: 'safeguards',
+    title: 'Authentication, private persistence, and execution safeguards',
+    body: 'Protected by Google Sign-In via Firebase Auth, server-verified JWTs, and private per-user Firestore rules. Connector endpoints enforce SSRF blocking, OAuth tokens are encrypted at rest, and write actions require explicit confirmation.',
+    spec: 'Firebase Auth · Private Firestore rules · SSRF protection · Encrypted tokens',
+  },
+];
+
+export const TECH_SPECS = [
+  {
+    label: 'Orchestration',
+    detail: 'libfx stateful actors · Parallel specialists · Automatic Chief of Staff handoffs',
+  },
+  {
+    label: 'Auth & persistence',
+    detail: 'Google Sign-In · Server-verified JWTs · Private per-user Firestore workspaces',
+  },
+  {
+    label: 'Compute runtime',
+    detail: 'Per-card sandbox · Python, Node.js, Bun, GCC · Downloadable task artifacts',
+  },
+  {
+    label: 'MCP connectors',
+    detail: 'Streamable HTTP · OAuth 2.1 PKCE · SHA-256 schema pinning · Inline write approvals',
+  },
+];
