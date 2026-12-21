@@ -519,3 +519,17 @@ export async function deleteMcpConnector(_ownerId: string, connectorId: string):
     method: 'DELETE',
   });
 }
+
+export interface ActiveRun {
+  taskId: string;
+  runId: string;
+  actorId: 'sora' | 'marcus' | 'devon' | 'nadia';
+}
+
+/** Runs executing on the server, including ones started from other tabs or before a reload. */
+export async function fetchActiveRuns(): Promise<ActiveRun[]> {
+  const res = await apiJson<{ ok: boolean; runs?: ActiveRun[] }>('/api/agent/active', {
+    method: 'GET',
+  });
+  return res.runs ?? [];
+}

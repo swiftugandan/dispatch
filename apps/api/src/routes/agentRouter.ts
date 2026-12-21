@@ -150,6 +150,15 @@ export function createAgentRouter(deps: AgentRouterDeps): Router {
   );
 
   router.get(
+    '/api/agent/active',
+    deps.authMiddleware,
+    asyncRoute(async (req, res) => {
+      const runs = await deps.agentRunService.listActiveRuns(req.user!.uid);
+      res.json({ ok: true, runs });
+    }),
+  );
+
+  router.get(
     '/api/agent/stream/:runId',
     deps.authMiddleware,
     asyncRoute(async (req, res) => {
