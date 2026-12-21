@@ -298,6 +298,8 @@ export function computeBoardHash(tasks: BoardTaskDTO[], activeTaskIds: string[])
           .digest('hex')
           .slice(0, 8),
         revisionCount: t.revisionCount,
+        landState: t.landState ?? 'open',
+        touchedPaths: t.touchedPaths ?? [],
         deliverableHash: crypto
           .createHash('sha1')
           .update(t.deliverable || '')
@@ -350,6 +352,7 @@ export function formatBoardSnapshot(tasks: BoardTaskDTO[], activeTaskIds: string
     return 'The Kanban board is currently empty.';
   }
   const activeSet = new Set(activeTaskIds);
+  const codeOf = new Map(tasks.map((t) => [t.id, t.code]));
   return COLUMN_ORDER.map((col) => {
     const items = tasks.filter((t) => t.column === col);
     if (items.length === 0) return `## ${col.toUpperCase()} (0)\n- (none)`;
@@ -360,7 +363,18 @@ export function formatBoardSnapshot(tasks: BoardTaskDTO[], activeTaskIds: string
           ? 'Unassigned'
           : `${ACTOR_ROSTER[t.assigneeId].name} (${t.assigneeId})`;
       const deliverableTag = t.deliverable ? ` | deliverable: ${countWords(t.deliverable)}w` : '';
-      return `- [${t.id}] ${t.code} | "${t.title}" | ${t.priority} | ${assignee}${runningTag} | ${t.liveStatus || 'idle'}${deliverableTag}`;
+      const landTag = t.landState && t.landState !== 'open' ? ` | change: ${t.landState.replace(/_/g, ' ')}` : '';
+      const dependsTag =
+        t.dependsOnTaskId && codeOf.has(t.dependsOnTaskId) ? ` | builds on ${codeOf.get(t.dependsOnTaskId)}` : '';
+      const steps = tasks.filter((s) => s.parentTaskId === t.id).map((s) => s.code);
+      const planTag = steps.length > 0 ? ` | PLAN, no work of its own; steps: ${steps.join(', ')}` : '';
+      const stepTag = t.parentTaskId && codeOf.has(t.parentTaskId) ? ` | step of ${codeOf.get(t.parentTaskId)}` : '';
+      const paths = t.touchedPaths ?? [];
+      const pathsTag =
+        paths.length > 0 && t.landState !== 'landed'
+          ? ` | files: ${paths.slice(0, 6).join(', ')}${paths.length > 6 ? ` +${paths.length - 6} more` : ''}`
+          : '';
+      return `- [${t.id}] ${t.code} | "${t.title}" | ${t.priority} | ${assignee}${runningTag} | ${t.liveStatus || 'idle'}${deliverableTag}${landTag}${planTag}${stepTag}${dependsTag}${pathsTag}`;
     });
     return `## ${col.toUpperCase()} (${items.length})\n${lines.join('\n')}`;
   }).join('\n\n');

@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, it } from 'node:test';
 import { createApp, type CreateAppOptions } from '@dispatch/api';
 import { createDrizzleDatabase } from '@dispatch/db';
 import { createCoordinationStore, loadServerConfig } from '@dispatch/platform';
-import { buildTaskWorkflowId, registerPendingApproval } from '@dispatch/runtime';
+import { FakeCodeHost, ProjectService, buildTaskWorkflowId, registerPendingApproval } from '@dispatch/runtime';
 import {
   FakeCoordinationStore,
   FakeDatabaseStore,
   FakeTemporalOrchestrator,
-  FakeWorkspaceObjectStore,
   createTestConfig,
 } from '../helpers/fakes.ts';
 
@@ -21,10 +21,12 @@ interface RunningServer {
   db: FakeDatabaseStore;
   coord: FakeCoordinationStore;
   temporal: FakeTemporalOrchestrator;
-  objectStore: FakeWorkspaceObjectStore;
+  host: FakeCodeHost;
 }
 
 const activeServers: RunningServer[] = [];
+const WEBHOOK_SECRET = 'test-webhook-secret';
+const json = { 'Content-Type': 'application/json', Origin: 'http://localhost:3000' };
 
 afterEach(async () => {
   while (activeServers.length > 0) {
@@ -39,15 +41,15 @@ async function startTestServer(
   const db = new FakeDatabaseStore();
   const coord = new FakeCoordinationStore();
   const temporal = new FakeTemporalOrchestrator();
-  const objectStore = new FakeWorkspaceObjectStore();
-  const config = overrides.config ?? createTestConfig();
+  const host = new FakeCodeHost();
+  const config = overrides.config ?? createTestConfig({ webhookSecret: WEBHOOK_SECRET });
 
   const created = createApp({
     config,
     db,
     coord,
     temporal,
-    objectStore,
+    projects: new ProjectService(db, host, config),
     getBackendInfoFn: () => ({ backend: 'wasm', nativeAvailable: false }) as never,
     ...overrides,
   });
@@ -62,7 +64,7 @@ async function startTestServer(
     db,
     coord,
     temporal,
-    objectStore,
+    host,
   };
   activeServers.push(running);
   return running;
@@ -98,7 +100,7 @@ describe('Layered API: Health, Readiness, and /runtime-config.js', () => {
       database: true,
       coordination: true,
       temporal: true,
-      objectStorage: true,
+      codeHost: true,
     });
 
     srv.temporal.healthy = false;
@@ -210,32 +212,19 @@ describe('Layered API: Local Authentication & Origin CSRF', () => {
   });
 });
 
-describe('Layered API: Board CRUD, S3 Workspace Files, and Cleanup', () => {
-  it('creates, updates, logs, seeds, and deletes tasks with Postgres + S3 cleanup', async () => {
+describe('Layered API: board CRUD', () => {
+  it('creates, updates, logs, seeds, and deletes tasks', async () => {
     const srv = await startTestServer();
-    const originHeaders = {
-      'Content-Type': 'application/json',
-      Origin: 'http://localhost:3000',
-    };
 
-    const seed1 = await fetch(`${srv.baseUrl}/api/board/seed`, {
-      method: 'POST',
-      headers: originHeaders,
-    });
+    const seed1 = await fetch(`${srv.baseUrl}/api/board/seed`, { method: 'POST', headers: json });
     assert.equal(seed1.status, 200);
-    const snap1 = (await seed1.json()) as { tasks: Array<{ id: string }> };
-    assert.equal(snap1.tasks.length, 3);
-
-    const seed2 = await fetch(`${srv.baseUrl}/api/board/seed`, {
-      method: 'POST',
-      headers: originHeaders,
-    });
-    const snap2 = (await seed2.json()) as { tasks: Array<{ id: string }> };
-    assert.equal(snap2.tasks.length, 3);
+    assert.equal(((await seed1.json()) as { tasks: unknown[] }).tasks.length, 3);
+    const seed2 = await fetch(`${srv.baseUrl}/api/board/seed`, { method: 'POST', headers: json });
+    assert.equal(((await seed2.json()) as { tasks: unknown[] }).tasks.length, 3, 'seeding twice adds nothing');
 
     const createdRes = await fetch(`${srv.baseUrl}/api/tasks`, {
       method: 'POST',
-      headers: originHeaders,
+      headers: json,
       body: JSON.stringify({ title: 'Write local benchmarks', priority: 'high' }),
     });
     assert.equal(createdRes.status, 201);
@@ -244,143 +233,248 @@ describe('Layered API: Board CRUD, S3 Workspace Files, and Cleanup', () => {
 
     const patchRes = await fetch(`${srv.baseUrl}/api/tasks/${task.id}`, {
       method: 'PATCH',
-      headers: originHeaders,
+      headers: json,
       body: JSON.stringify({ column: 'in_progress', assigneeId: 'devon' }),
     });
     assert.equal(patchRes.status, 200);
 
     const logRes = await fetch(`${srv.baseUrl}/api/tasks/${task.id}/logs`, {
       method: 'POST',
-      headers: originHeaders,
-      body: JSON.stringify({
-        actorId: 'devon',
-        kind: 'status',
-        title: 'Started',
-        detail: 'Running inside unkernel VM',
-      }),
+      headers: json,
+      body: JSON.stringify({ actorId: 'devon', kind: 'status', title: 'Started', detail: 'Running' }),
     });
     assert.equal(logRes.status, 201);
+    const logsJson = (await (await fetch(`${srv.baseUrl}/api/tasks/${task.id}/logs`)).json()) as {
+      logs: Array<{ title: string }>;
+    };
+    assert.equal(logsJson.logs[0]!.title, 'Started');
 
-    const logsList = await fetch(`${srv.baseUrl}/api/tasks/${task.id}/logs`);
-    const logsJson = (await logsList.json()) as { logs: Array<{ title: string }> };
-    assert.equal(logsJson.logs[0].title, 'Started');
-
-    await srv.objectStore.writeFile('local-owner', task.id, 'report.md', '# Local Report');
-    const filesRes = await fetch(`${srv.baseUrl}/api/workspace/${task.id}/files`);
-    assert.equal(filesRes.status, 200);
-    const filesJson = (await filesRes.json()) as { files: Array<{ path: string }> };
-    assert.deepEqual(
-      filesJson.files.map((f) => f.path),
-      ['report.md'],
-    );
-
-    const previewRes = await fetch(
-      `${srv.baseUrl}/api/workspace/${task.id}/file?path=report.md`,
-    );
-    assert.equal(previewRes.status, 200);
-    const previewJson = (await previewRes.json()) as { content: string };
-    assert.equal(previewJson.content, '# Local Report');
-
-    const traversalRes = await fetch(
-      `${srv.baseUrl}/api/workspace/${task.id}/file?path=../../etc/passwd`,
-    );
-    assert.equal(traversalRes.status, 400);
-
-    const downloadRes = await fetch(
-      `${srv.baseUrl}/api/workspace/${task.id}/download?path=report.md`,
-    );
-    assert.equal(downloadRes.status, 200);
-    assert.equal(await downloadRes.text(), '# Local Report');
-
-    const delRes = await fetch(`${srv.baseUrl}/api/tasks/${task.id}`, {
-      method: 'DELETE',
-      headers: { Origin: 'http://localhost:3000' },
-    });
+    // A task with no work on the code host is deleted at once.
+    const delRes = await fetch(`${srv.baseUrl}/api/tasks/${task.id}`, { method: 'DELETE', headers: json });
     assert.equal(delRes.status, 200);
-    const afterFiles = await srv.objectStore.listFiles('local-owner', task.id);
-    assert.equal(afterFiles.fileCount, 0);
+    assert.equal(await srv.db.getTask('local-owner', task.id), null);
+    assert.equal(srv.temporal.signals.length, 0);
+  });
+
+  it('hands deletion of a task with a pull request to its workflow', async () => {
+    const srv = await startTestServer();
+    const created = await fetch(`${srv.baseUrl}/api/tasks`, { method: 'POST', headers: json, body: JSON.stringify({ title: 'Chapter one' }) });
+    const { task } = (await created.json()) as { task: { id: string } };
+    await srv.db.updateTaskGit('local-owner', task.id, { branch: 'dispatch/d-01', prNumber: 3, landState: 'ready' });
+
+    const delRes = await fetch(`${srv.baseUrl}/api/tasks/${task.id}`, { method: 'DELETE', headers: json });
+    assert.equal(delRes.status, 202);
+    assert.deepEqual(
+      srv.temporal.signals.map((s) => [s.taskId, s.signal]),
+      [[task.id, 'discardSignal']],
+    );
+    assert.ok(await srv.db.getTask('local-owner', task.id), 'the workflow removes the row once the branch is gone');
+  });
+
+  it('asks a person about a task whose unfinished dependency was deleted', async () => {
+    const srv = await startTestServer();
+    const base = await srv.db.createTask('local-owner', {
+      code: '', title: 'Spec', description: '', column: 'assigned', priority: 'medium', assigneeId: 'marcus',
+      liveStatus: '', deliverable: '', chiefNotes: '', revisionCount: 0, order: 1,
+    });
+    const waiting = await srv.db.createTask('local-owner', {
+      code: '', title: 'Build', description: '', column: 'assigned', priority: 'medium', assigneeId: 'devon',
+      liveStatus: `Starts when ${base.code} is done`, deliverable: '', chiefNotes: '', revisionCount: 0, order: 2,
+      dependsOnTaskId: base.id,
+    });
+
+    const delRes = await fetch(`${srv.baseUrl}/api/tasks/${base.id}`, { method: 'DELETE', headers: json });
+    assert.equal(delRes.status, 200);
+    const after = await srv.db.getTask('local-owner', waiting.id);
+    assert.equal(after?.landState, 'needs_person', 'it would otherwise wait for a task that no longer exists');
+    assert.match(after?.needsPersonReason ?? '', new RegExp(`${base.code} was deleted`));
   });
 });
 
-describe('Layered API: Temporal Agent Runs, Last-Event-ID Reconnect, Steering, and Approvals', () => {
-  it('starts Temporal workflow, streams SSE with X-Run-Id, replays missed events via Last-Event-ID, steers, and signals approvals', async () => {
+describe('Layered API: projects, reviews and code host webhooks', () => {
+  it('creates the default project on the code host and lets the owner add and configure projects', async () => {
     const srv = await startTestServer();
 
-    srv.temporal.onStartHook = async (input) => {
+    const listed = (await (await fetch(`${srv.baseUrl}/api/projects`)).json()) as {
+      projects: Array<{ id: string; name: string; isDefault: boolean; landMode: string; repoUrl: string }>;
+    };
+    assert.equal(listed.projects.length, 1);
+    const [defaultProject] = listed.projects;
+    assert.equal(defaultProject!.isDefault, true);
+    assert.equal(defaultProject!.landMode, 'on_ready');
+
+    const createRes = await fetch(`${srv.baseUrl}/api/projects`, {
+      method: 'POST',
+      headers: json,
+      body: JSON.stringify({ name: 'Field notes', kind: 'research' }),
+    });
+    assert.equal(createRes.status, 201);
+    const { project } = (await createRes.json()) as { project: { id: string; kind: string; requiredChecks: string[] } };
+    assert.equal(project.kind, 'research');
+    assert.deepEqual(project.requiredChecks, []);
+
+    const patchRes = await fetch(`${srv.baseUrl}/api/projects/${project.id}`, {
+      method: 'PATCH',
+      headers: json,
+      body: JSON.stringify({ landMode: 'on_approval', requiredChecks: ['ci/test'] }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = ((await patchRes.json()) as { project: { landMode: string; requiredChecks: string[] } }).project;
+    assert.equal(patched.landMode, 'on_approval');
+    assert.deepEqual(patched.requiredChecks, ['ci/test']);
+    const repo = (await srv.db.getProject('local-owner', project.id))!.repo;
+    assert.deepEqual(
+      (await srv.host.getProtection(repo))?.contexts,
+      ['dispatch/review', 'ci/test'],
+      'Elena\'s review stays required alongside the project checks',
+    );
+
+    const tree = (await (await fetch(`${srv.baseUrl}/api/projects/${project.id}/tree`)).json()) as {
+      entries: Array<{ path: string }>;
+    };
+    assert.ok(tree.entries.some((e) => e.path === 'README.md'), 'a new project starts with a README');
+
+    const traversal = await fetch(`${srv.baseUrl}/api/projects/${project.id}/file?path=../../etc/passwd`);
+    assert.equal(traversal.status, 400);
+
+    const board = (await (await fetch(`${srv.baseUrl}/api/board`)).json()) as { projects: unknown[] };
+    assert.equal(board.projects.length, 2);
+  });
+
+  it('sends a person review to the task workflow, with a revision going back to the assignee', async () => {
+    const srv = await startTestServer();
+    const created = await fetch(`${srv.baseUrl}/api/tasks`, {
+      method: 'POST',
+      headers: json,
+      body: JSON.stringify({ title: 'Chapter two', assigneeId: 'sora' }),
+    });
+    const { task } = (await created.json()) as { task: { id: string } };
+
+    const res = await fetch(`${srv.baseUrl}/api/tasks/${task.id}/review`, {
+      method: 'POST',
+      headers: json,
+      body: JSON.stringify({ verdict: 'revise', notes: 'Shorter opening' }),
+    });
+    assert.equal(res.status, 202);
+    assert.deepEqual(srv.temporal.signals.at(-1)?.payload, {
+      verdict: 'revise',
+      by: 'person',
+      notes: 'Shorter opening',
+      redispatch: true,
+      assigneeId: 'sora',
+    });
+  });
+
+  it('accepts only signed webhooks and routes each event to the task it concerns', async () => {
+    const srv = await startTestServer();
+    const listed = (await (await fetch(`${srv.baseUrl}/api/projects`)).json()) as { projects: Array<{ id: string }> };
+    const project = await srv.db.getProject('local-owner', listed.projects[0]!.id);
+    assert.ok(project);
+    const created = await fetch(`${srv.baseUrl}/api/tasks`, { method: 'POST', headers: json, body: JSON.stringify({ title: 'Index' }) });
+    const { task } = (await created.json()) as { task: { id: string } };
+    await srv.db.updateTaskGit('local-owner', task.id, {
+      projectId: project.id,
+      branch: 'dispatch/d-01',
+      prNumber: 4,
+      landState: 'ready',
+      touchedPaths: ['index.md'],
+    });
+    srv.temporal.running.add(`local-owner:${task.id}`);
+
+    const send = (body: unknown, secret = WEBHOOK_SECRET) => {
+      const raw = JSON.stringify(body);
+      return fetch(`${srv.baseUrl}/api/hooks/code-host`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forgejo-Signature': crypto.createHmac('sha256', secret).update(raw).digest('hex'),
+        },
+        body: raw,
+      });
+    };
+    const hostEvents = () => srv.temporal.signals.filter((s) => s.signal === 'hostEventSignal').map((s) => s.taskId);
+
+    const forged = await send({ repository: { full_name: project.repo }, ref: 'refs/heads/dispatch/d-01' }, 'wrong');
+    assert.equal(forged.status, 401);
+    assert.deepEqual(hostEvents(), []);
+
+    assert.equal((await send({ repository: { full_name: project.repo }, pull_request: { number: 4, head: { ref: 'dispatch/d-01' } } })).status, 204);
+    assert.deepEqual(hostEvents(), [task.id]);
+
+    // A push to the default branch can affect every open change in the project.
+    assert.equal((await send({ repository: { full_name: project.repo }, ref: `refs/heads/${project.defaultBranch}` })).status, 204);
+    assert.deepEqual(hostEvents(), [task.id, task.id]);
+
+    // Events for repositories Dispatch does not manage are acknowledged and ignored.
+    assert.equal((await send({ repository: { full_name: 'someone/else' }, ref: 'refs/heads/main' })).status, 204);
+    assert.equal(hostEvents().length, 2);
+  });
+});
+
+describe('Layered API: specialist runs, reconnects, steering, and approvals', () => {
+  it('signals the task workflow, streams the turn, replays missed events, steers, and relays approvals', async () => {
+    const srv = await startTestServer();
+    const created = await fetch(`${srv.baseUrl}/api/tasks`, { method: 'POST', headers: json, body: JSON.stringify({ title: 'Run workflow' }) });
+    const { task } = (await created.json()) as { task: { id: string } };
+
+    // Play the worker's part: mark the turn active and write its events.
+    srv.temporal.onSignal = ({ signal, payload }) => {
+      if (signal !== 'runTurnSignal') return;
+      const { runId, actorId } = payload as { runId: string; actorId: string };
+      void srv.coord.setEx(`dispatch:active:local-owner:${task.id}`, 60, JSON.stringify({ runId, actorId }));
       setTimeout(() => {
         void srv.coord
-          .appendRunEvent(input.runId, { type: 'status', message: 'Hydrating unkernel VM' })
-          .then(() =>
-            srv.coord.appendRunEvent(input.runId, {
-              type: 'done',
-              deliverable: 'All local tests green',
-            }),
-          );
+          .appendRunEvent(runId, { type: 'status', message: 'Opening the project checkout' })
+          .then(() => srv.coord.appendRunEvent(runId, { type: 'done', deliverable: 'All local tests green' }))
+          .then(() => srv.coord.appendRunEvent(runId, { type: 'run_finished' }));
       }, 20);
     };
 
     const runRes = await fetch(`${srv.baseUrl}/api/agent/run`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        task: { id: 'task_temporal_1', code: 'D-01', title: 'Run workflow' },
-        actorId: 'devon',
-      }),
+      headers: json,
+      body: JSON.stringify({ taskId: task.id, actorId: 'devon' }),
     });
     assert.equal(runRes.status, 200);
     const runId = runRes.headers.get('x-run-id');
     assert.ok(runId && /^run_/.test(runId));
     const sseText = await runRes.text();
     assert.ok(sseText.includes('id: 1'));
-    assert.ok(sseText.includes('Hydrating unkernel VM'));
-    assert.ok(sseText.includes('id: 2'));
+    assert.ok(sseText.includes('Opening the project checkout'));
     assert.ok(sseText.includes('All local tests green'));
+    assert.deepEqual(srv.temporal.signals[0]!.payload, { runId, actorId: 'devon', reason: { kind: 'assignment' } });
 
-    const reconnectRes = await fetch(`${srv.baseUrl}/api/agent/stream/${runId}`, {
-      headers: { 'Last-Event-ID': '1' },
-    });
-    assert.equal(reconnectRes.status, 200);
-    const replayText = await reconnectRes.text();
-    assert.equal(replayText.includes('Hydrating unkernel VM'), false);
-    assert.ok(replayText.includes('id: 2'));
-    assert.ok(replayText.includes('All local tests green'));
+    const replay = await (await fetch(`${srv.baseUrl}/api/agent/stream/${runId}`, { headers: { 'Last-Event-ID': '1' } })).text();
+    assert.equal(replay.includes('Opening the project checkout'), false);
+    assert.ok(replay.includes('All local tests green'));
 
-    const adminStatusRes = await fetch(`${srv.baseUrl}/api/admin/status`);
-    assert.equal(adminStatusRes.status, 200);
-    const adminStatus = (await adminStatusRes.json()) as {
-      activeWorkerCount: number;
+    const adminStatus = (await (await fetch(`${srv.baseUrl}/api/admin/status`)).json()) as {
       activeWorkerTaskIds: string[];
+      codeHost: string | null;
     };
-    assert.equal(adminStatus.activeWorkerCount, 1);
-    assert.deepEqual(adminStatus.activeWorkerTaskIds, ['task_temporal_1']);
+    assert.deepEqual(adminStatus.activeWorkerTaskIds, [task.id]);
+    assert.equal(adminStatus.codeHost, 'forgejo');
 
     const dupRun = await fetch(`${srv.baseUrl}/api/agent/run`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        task: { id: 'task_temporal_1', code: 'D-01', title: 'Run workflow' },
-        actorId: 'devon',
-      }),
+      headers: json,
+      body: JSON.stringify({ taskId: task.id, actorId: 'devon' }),
     });
     assert.equal(dupRun.status, 409);
 
     const steerRes = await fetch(`${srv.baseUrl}/api/agent/steer`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskId: 'task_temporal_1', guidance: 'Focus on latency p99' }),
+      headers: json,
+      body: JSON.stringify({ taskId: task.id, guidance: 'Focus on latency p99' }),
     });
     assert.equal(steerRes.status, 200);
-    const expectedWfId = buildTaskWorkflowId('local-owner', 'task_temporal_1');
-    assert.deepEqual(srv.temporal.steerSignals, [
-      { workflowId: expectedWfId, guidance: 'Focus on latency p99' },
-    ]);
     assert.deepEqual(await srv.coord.popSteers(runId), ['Focus on latency p99']);
 
     await registerPendingApproval(srv.coord, {
       approvalId: 'apr_wf_1',
       ownerId: 'local-owner',
-      workflowId: expectedWfId,
-      taskId: 'task_temporal_1',
+      workflowId: buildTaskWorkflowId('local-owner', task.id),
+      taskId: task.id,
       connectorId: 'conn-1',
       toolName: 'create_pr',
       riskClass: 'write',
@@ -388,20 +482,16 @@ describe('Layered API: Temporal Agent Runs, Last-Event-ID Reconnect, Steering, a
     });
     const aprRes = await fetch(`${srv.baseUrl}/api/mcp/approval`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: json,
       body: JSON.stringify({ approvalId: 'apr_wf_1', action: 'approve_once' }),
     });
     assert.equal(aprRes.status, 200);
-    assert.deepEqual(srv.temporal.approvalSignals, [
-      {
-        workflowId: expectedWfId,
-        payload: { approvalId: 'apr_wf_1', action: 'approve_once', reason: undefined },
-      },
-    ]);
+    const approval = srv.temporal.signals.find((s) => s.signal === 'approvalSignal');
+    assert.deepEqual(approval?.payload, { approvalId: 'apr_wf_1', action: 'approve_once', reason: undefined });
 
     const missingApr = await fetch(`${srv.baseUrl}/api/mcp/approval`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: json,
       body: JSON.stringify({ approvalId: 'apr_missing', action: 'deny' }),
     });
     assert.equal(missingApr.status, 404);

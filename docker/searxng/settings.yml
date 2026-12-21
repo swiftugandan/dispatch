@@ -1,0 +1,19 @@
+# SearXNG for Dispatch's web_search tool: a private metasearch service that only the API and
+# worker call, through its JSON API. The secret comes from SEARXNG_SECRET in the environment.
+use_default_settings: true
+
+general:
+  instance_name: dispatch-search
+  enable_metrics: false
+
+server:
+  # Only Dispatch calls this instance, from inside the compose network.
+  limiter: false
+  public_instance: false
+  image_proxy: false
+
+search:
+  safe_search: 1
+  formats:
+    - html
+    - json

@@ -4,410 +4,573 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { describe, it } from 'node:test';
 import type {
-  AgentTaskWorkflowInput,
-  AgentTaskWorkflowState,
   ApprovalSignalPayload,
+  ChiefInput,
+  ChiefTurnInput,
+  FinalizeTurnInput,
+  FinalizeTurnOutput,
+  McpApprovalRequestEvent,
+  PullRequestObservation,
+  ReviewSignalPayload,
+  RunTurnSignalPayload,
   SpecialistStepInput,
   SpecialistStepOutput,
-  SteerSignalPayload,
+  TaskWorkflowState,
+  WorkerReportDTO,
 } from '@dispatch/contracts';
-import { buildTaskWorkflowId } from '@dispatch/runtime';
+import { buildChiefWorkflowId, buildTaskWorkflowId } from '@dispatch/runtime';
 import { isTransientAgentError } from '@dispatch/worker';
 import {
-  AgentTaskWorkflow,
-  approvalSignal,
-  executeAgentTaskWorkflow,
-  runStateQuery,
-  steerSignal,
-  type AgentTaskWorkflowRuntime,
+  executeChiefWorkflow,
+  executeTaskWorkflow,
+  type ChiefActivities,
+  type TaskActivities,
+  type TaskWorkflowRuntime,
 } from '@dispatch/workflows';
 
-interface WorkflowTestHarness {
-  runtime: AgentTaskWorkflowRuntime;
-  stepInputs: SpecialistStepInput[];
-  cleanupCalls: Array<{ ownerId: string; taskId: string; runId: string }>;
-  nonCancellableCalls: number;
-  getState(): AgentTaskWorkflowState;
-  sendSteer(payload: SteerSignalPayload): void;
-  sendApproval(payload: ApprovalSignalPayload): void;
-  waitUntilPaused(): Promise<void>;
-  triggerApprovalTimeout(): void;
+const OWNER = 'owner-1';
+const TASK = 'task-1';
+
+/** Lets the workflow run until it blocks on a signal, a timer or an unresolved activity. */
+const settle = () => new Promise<void>((r) => setImmediate(r)).then(() => new Promise<void>((r) => setImmediate(r)));
+
+interface Waiter {
+  predicate: () => boolean;
+  resolve: (woke: boolean) => void;
 }
 
-function createWorkflowHarness(
-  stepHandler: (input: SpecialistStepInput) => Promise<SpecialistStepOutput>,
-): WorkflowTestHarness {
-  const stepInputs: SpecialistStepInput[] = [];
-  const cleanupCalls: Array<{ ownerId: string; taskId: string; runId: string }> = [];
-  let nonCancellableCalls = 0;
+/**
+ * Drives `executeTaskWorkflow` with scripted activities and a virtual clock. Signals wake waiting
+ * conditions at once; timers fire only when the test calls `elapse()`.
+ */
+function taskHarness(overrides: Partial<TaskActivities> = {}) {
+  const calls: Array<{ name: string; input: unknown }> = [];
+  const waiters: Waiter[] = [];
+  const handlers: Record<string, (payload: never) => void> = {};
+  let stateHandler: (() => TaskWorkflowState) | null = null;
+  let cancel: (() => void) | null = null;
+  let runCounter = 0;
 
-  let queryHandler: (() => AgentTaskWorkflowState) | null = null;
-  let steerHandler: ((payload: SteerSignalPayload) => void) | null = null;
-  let approvalHandler: ((payload: ApprovalSignalPayload) => void) | null = null;
+  const record = <K extends keyof TaskActivities>(name: K, impl: TaskActivities[K]): TaskActivities[K] =>
+    (async (input: unknown) => {
+      calls.push({ name, input });
+      return (impl as (i: unknown) => Promise<unknown>)(input);
+    }) as TaskActivities[K];
 
-  let waitingPredicate: (() => boolean) | null = null;
-  let waitingResolve: ((ok: boolean) => void) | null = null;
-  let pausedNotify: (() => void) | null = null;
+  const report = (taskId: string): WorkerReportDTO =>
+    ({ taskId, actorId: 'sora', summary: 'done' }) as unknown as WorkerReportDTO;
 
-  const checkWaiting = () => {
-    if (waitingPredicate && waitingResolve && waitingPredicate()) {
-      const resolve = waitingResolve;
-      waitingPredicate = null;
-      waitingResolve = null;
-      resolve(true);
+  const defaults: TaskActivities = {
+    loadTaskStateActivity: async () => ({ landState: 'open', prNumber: null, assigneeId: null }),
+    beginTurnActivity: async () => {},
+    runSpecialistStepActivity: async () => ({ outcome: 'completed', finalText: 'done', changedPaths: [], model: 'm' }),
+    finalizeTurnActivity: async (i: FinalizeTurnInput): Promise<FinalizeTurnOutput> => ({
+      landState: 'ready',
+      prNumber: 7,
+      report: report(i.taskId),
+    }),
+    clearActiveRunActivity: async () => {},
+    rejectRunActivity: async () => {},
+    reportToChiefActivity: async () => {},
+    recordReviewActivity: async ({ review }) => ({ landState: review.verdict === 'approve' ? 'landing' : 'open' }),
+    observePullRequestActivity: async () => observation(),
+    markLandedActivity: async () => {},
+    prepareConflictActivity: async () => ({ paths: ['book/hero.md'], incomingCommits: ['abc123'] }),
+    acceptForeignCommitsActivity: async () => {},
+    markNeedsPersonActivity: async () => {},
+    markClosedActivity: async () => {},
+    discardTaskActivity: async () => {},
+  };
+
+  const activities = Object.fromEntries(
+    (Object.keys(defaults) as Array<keyof TaskActivities>).map((name) => [
+      name,
+      record(name, (overrides[name] ?? defaults[name]) as never),
+    ]),
+  ) as unknown as TaskActivities;
+
+  const recheck = () => {
+    for (const w of [...waiters]) {
+      if (w.predicate()) {
+        waiters.splice(waiters.indexOf(w), 1);
+        w.resolve(true);
+      }
     }
   };
+  const on =
+    (name: string) =>
+    <P,>(h: (payload: P) => void) => {
+      handlers[name] = h as (payload: never) => void;
+    };
 
-  const runtime: AgentTaskWorkflowRuntime = {
-    workflowId: 'task-run-test-wf-1',
-    async runSpecialistStep(input) {
-      stepInputs.push(input);
-      return stepHandler(input);
+  const runtime: TaskWorkflowRuntime = {
+    workflowId: buildTaskWorkflowId(OWNER, TASK),
+    activities,
+    newRunId: () => `run_followup_${++runCounter}`,
+    setStateHandler: (h) => {
+      stateHandler = h;
     },
-    async clearActiveRun(input) {
-      cleanupCalls.push(input);
-    },
-    setRunStateHandler(handler) {
-      queryHandler = handler;
-    },
-    setSteerHandler(handler) {
-      steerHandler = handler;
-    },
-    setApprovalHandler(handler) {
-      approvalHandler = handler;
-    },
-    waitForApproval(predicate) {
-      if (predicate()) return Promise.resolve(true);
-      return new Promise<boolean>((resolve) => {
-        waitingPredicate = predicate;
-        waitingResolve = resolve;
-        if (pausedNotify) {
-          const notify = pausedNotify;
-          pausedNotify = null;
-          notify();
-        }
+    onRunTurn: on('runTurn'),
+    onApproval: on('approval'),
+    onStop: on('stop'),
+    onReview: on('review'),
+    onHostEvent: on('hostEvent'),
+    onDiscard: on('discard'),
+    wait: (predicate) =>
+      predicate() ? Promise.resolve(true) : new Promise((resolve) => waiters.push({ predicate, resolve })),
+    async runCancellable(fn) {
+      const cancelled = new Promise<{ cancelled: true }>((resolve) => {
+        cancel = () => resolve({ cancelled: true });
       });
+      try {
+        return await Promise.race([fn().then((value) => ({ cancelled: false as const, value })), cancelled]);
+      } finally {
+        cancel = null;
+      }
     },
-    async runNonCancellable(fn) {
-      nonCancellableCalls += 1;
-      return fn();
-    },
+    cancelCurrent: () => cancel?.(),
+    runNonCancellable: (fn) => fn(),
+    shouldContinueAsNew: () => false,
+    continueAsNew: () => Promise.reject(new Error('not used')),
+  };
+
+  const signal = (name: string, payload?: unknown) => {
+    const h = handlers[name];
+    assert.ok(h, `no handler for ${name}`);
+    (h as (p: unknown) => void)(payload);
+    recheck();
   };
 
   return {
+    calls,
     runtime,
-    stepInputs,
-    cleanupCalls,
-    get nonCancellableCalls() {
-      return nonCancellableCalls;
+    callsOf: (name: keyof TaskActivities) => calls.filter((c) => c.name === name).map((c) => c.input),
+    state: () => {
+      assert.ok(stateHandler);
+      return stateHandler();
     },
-    getState() {
-      assert.ok(queryHandler, 'runStateQuery handler must be registered');
-      return queryHandler();
+    runTurn: (payload: Partial<RunTurnSignalPayload> = {}) =>
+      signal('runTurn', { runId: 'run_1', actorId: 'sora', reason: { kind: 'assignment' }, ...payload }),
+    approval: (payload: ApprovalSignalPayload) => signal('approval', payload),
+    review: (payload: ReviewSignalPayload) => signal('review', payload),
+    hostEvent: () => signal('hostEvent'),
+    stop: () => signal('stop'),
+    discard: () => signal('discard'),
+    /** Fires every pending timer. */
+    elapse: () => {
+      for (const w of waiters.splice(0)) w.resolve(false);
     },
-    sendSteer(payload) {
-      assert.ok(steerHandler, 'steerSignal handler must be registered');
-      steerHandler(payload);
-    },
-    sendApproval(payload) {
-      assert.ok(approvalHandler, 'approvalSignal handler must be registered');
-      approvalHandler(payload);
-      checkWaiting();
-    },
-    waitUntilPaused() {
-      if (waitingResolve) return Promise.resolve();
-      return new Promise<void>((resolve) => {
-        pausedNotify = resolve;
-      });
-    },
-    triggerApprovalTimeout() {
-      assert.ok(waitingResolve, 'workflow must be paused awaiting approval');
-      const resolve = waitingResolve;
-      waitingPredicate = null;
-      waitingResolve = null;
-      resolve(false);
-    },
+    start: () => executeTaskWorkflow({ ownerId: OWNER, taskId: TASK }, runtime),
   };
 }
 
-function makeApproval(
-  overrides: Pick<
-    NonNullable<SpecialistStepOutput['pendingApproval']>,
-    'approvalId' | 'connectorId' | 'connectorName' | 'toolName' | 'riskClass'
-  >,
-): NonNullable<SpecialistStepOutput['pendingApproval']> {
+function observation(patch: Partial<PullRequestObservation> = {}): PullRequestObservation {
   return {
-    ...overrides,
-    namespacedTool: `${overrides.connectorId}__${overrides.toolName}`,
-    args: { preview: true },
-    toolDescription: `Invoke ${overrides.toolName}`,
-    schemaHash: 'sha256:test',
-    actorId: 'devon',
-    taskId: 'task_101',
-    expiresAt: Date.now() + 120_000,
+    state: 'open',
+    mergeable: true,
+    headSha: 'head',
+    mergeCommitSha: null,
+    failedChecks: [],
+    pendingChecks: [],
+    newComments: [],
+    foreignCommits: [],
+    dependencyProblem: null,
+    ...patch,
   };
 }
 
-function baseWorkflowInput(): AgentTaskWorkflowInput {
-  const task: AgentTaskWorkflowInput['task'] = {
-    id: 'task_101',
-    code: 'D-01',
-    title: 'Implement audit checklist',
-    description: 'Verify observability, security boundaries, and approval workflows',
-    column: 'in_progress',
-    priority: 'high',
-    assigneeId: 'devon',
-    liveStatus: 'Running',
-    deliverable: '',
-    chiefNotes: '',
-    revisionCount: 0,
-    order: 1,
-  };
+function approvalRequest(patch: Partial<McpApprovalRequestEvent>): McpApprovalRequestEvent {
   return {
-    runId: 'run_wf_1',
-    ownerId: 'owner-alpha',
-    taskId: 'task_101',
-    actorId: 'devon',
-    task,
-    boardTasks: [task],
-    model: 'qwen2.5-coder:7b',
-    traceContext: { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' },
+    approvalId: 'apr',
+    connectorId: 'conn',
+    connectorName: 'Connector',
+    toolName: 'tool',
+    namespacedTool: 'conn__tool',
+    riskClass: 'write',
+    args: {},
+    toolDescription: '',
+    schemaHash: 'h',
+    actorId: 'sora',
+    taskId: TASK,
+    expiresAt: Date.now() + 60_000,
+    ...patch,
   };
 }
 
-describe('@dispatch/workflows & @dispatch/worker Temporal contract & runtime tests', () => {
-  it('classifies transient vs permanent Temporal activity errors accurately', () => {
-    assert.equal(isTransientAgentError(new Error('ECONNRESET while calling Ollama')), true);
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+describe('task workflow', () => {
+  it('lands an approved change once the host reports the merge, then completes when idle', async () => {
+    const merged = { value: false };
+    const h = taskHarness({
+      observePullRequestActivity: async () =>
+        merged.value ? observation({ state: 'merged', mergeCommitSha: 'm1' }) : observation({ pendingChecks: ['ci'] }),
+    });
+    const done = h.start();
+    await settle();
+
+    h.runTurn();
+    await settle();
+    assert.equal(h.state().landState, 'ready');
+    assert.equal(h.state().prNumber, 7);
+    assert.equal(h.callsOf('reportToChiefActivity').length, 1, 'Elena receives the report');
+    assert.deepEqual(h.callsOf('clearActiveRunActivity'), [{ ownerId: OWNER, taskId: TASK, runId: 'run_1' }]);
+
+    h.review({ verdict: 'approve', by: 'elena', notes: 'Looks right', redispatch: false });
+    await settle();
+    assert.equal(h.state().landState, 'landing');
+
+    // Checks still running: nothing changes.
+    h.hostEvent();
+    await settle();
+    assert.equal(h.state().landState, 'landing');
+
+    merged.value = true;
+    h.hostEvent();
+    await settle();
+    assert.equal(h.state().landState, 'landed');
+    assert.deepEqual(h.callsOf('markLandedActivity'), [{ ownerId: OWNER, taskId: TASK, mergeCommitSha: 'm1' }]);
+
+    h.elapse();
+    await done;
+  });
+
+  it('sends the agent back to resolve conflicts and asks a person after two failed attempts', async () => {
+    const h = taskHarness({ observePullRequestActivity: async () => observation({ mergeable: false }) });
+    void h.start();
+    await settle();
+
+    h.runTurn();
+    await settle();
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      h.hostEvent();
+      await settle();
+    }
+    h.hostEvent();
+    await settle();
+
+    const turns = h.callsOf('beginTurnActivity') as Array<{ reason: { kind: string; paths?: string[] } }>;
+    assert.deepEqual(
+      turns.map((t) => t.reason.kind),
+      ['assignment', 'conflict', 'conflict'],
+    );
+    assert.deepEqual(turns[1]!.reason.paths, ['book/hero.md']);
+    assert.equal(h.callsOf('prepareConflictActivity').length, 2);
+    assert.equal(h.callsOf('markNeedsPersonActivity').length, 1);
+    assert.equal(h.state().landState, 'needs_person');
+    const fixes = h.callsOf('finalizeTurnActivity') as FinalizeTurnInput[];
+    assert.deepEqual(
+      fixes.map((f) => f.reasonKind),
+      ['assignment', 'conflict', 'conflict'],
+      'finalize learns why the turn ran, so a fix keeps an earlier approval',
+    );
+  });
+
+  it('keeps waiting when the host reports a conflict that git merges cleanly', async () => {
+    // Forgejo reports a pull request as unmergeable for a moment while it rechecks it.
+    const h = taskHarness({
+      observePullRequestActivity: async () => observation({ mergeable: false }),
+      prepareConflictActivity: async () => ({ paths: [], incomingCommits: [] }),
+    });
+    void h.start();
+    await settle();
+
+    h.runTurn();
+    await settle();
+    for (let poll = 1; poll <= 4; poll++) {
+      h.hostEvent();
+      await settle();
+    }
+
+    assert.equal(h.callsOf('prepareConflictActivity').length, 4);
+    assert.equal(h.callsOf('beginTurnActivity').length, 1, 'no fix turn');
+    assert.equal(h.callsOf('markNeedsPersonActivity').length, 0);
+    assert.equal(h.state().landState, 'ready');
+  });
+
+  it('turns failed checks into a fix turn that carries the check output', async () => {
+    const failing = { context: 'ci/test', description: 'failed', targetUrl: 'http://ci', logTail: 'AssertionError' };
+    let observed = 0;
+    const h = taskHarness({
+      observePullRequestActivity: async () =>
+        ++observed === 1 ? observation({ failedChecks: [failing] }) : observation({ state: 'merged', mergeCommitSha: 'm2' }),
+    });
+    void h.start();
+    await settle();
+    h.runTurn();
+    await settle();
+    h.hostEvent();
+    await settle();
+
+    const turns = h.callsOf('beginTurnActivity') as Array<{ reason: { kind: string; checks?: unknown[] } }>;
+    assert.equal(turns[1]!.reason.kind, 'check_failed');
+    assert.deepEqual(turns[1]!.reason.checks, [failing]);
+
+    h.hostEvent();
+    await settle();
+    assert.equal(h.state().landState, 'landed');
+  });
+
+  it('queues a revision turn for the chosen assignee when a review asks for changes', async () => {
+    const h = taskHarness();
+    void h.start();
+    await settle();
+    h.runTurn();
+    await settle();
+
+    h.review({ verdict: 'revise', by: 'person', notes: 'Cite the second source', redispatch: true, assigneeId: 'marcus' });
+    await settle();
+
+    const turns = h.callsOf('beginTurnActivity') as Array<{ actorId: string; reason: { kind: string; notes?: string } }>;
+    assert.equal(turns.length, 2);
+    assert.equal(turns[1]!.actorId, 'marcus');
+    assert.deepEqual(turns[1]!.reason, { kind: 'revision', notes: 'Cite the second source' });
+  });
+
+  it('ends the stream of a second turn request while one is running', async () => {
+    const step = deferred<SpecialistStepOutput>();
+    const h = taskHarness({ runSpecialistStepActivity: () => step.promise });
+    void h.start();
+    await settle();
+    h.runTurn();
+    await settle();
+
+    h.runTurn({ runId: 'run_2' });
+    await settle();
+    assert.deepEqual(h.callsOf('rejectRunActivity'), [
+      {
+        ownerId: OWNER,
+        taskId: TASK,
+        runId: 'run_2',
+        message: 'This task is already running; the new request was not started.',
+      },
+    ]);
+
+    // A repeat of the running request is ignored quietly.
+    h.runTurn();
+    await settle();
+    assert.equal(h.callsOf('rejectRunActivity').length, 1);
+
+    step.resolve({ outcome: 'completed', finalText: 'ok', changedPaths: [], model: 'm' });
+    await settle();
+    assert.equal(h.callsOf('beginTurnActivity').length, 1);
+  });
+
+  it('asks a person when finished work cannot be published, and still releases the run', async () => {
+    const h = taskHarness({
+      finalizeTurnActivity: async () => {
+        throw new Error('push rejected');
+      },
+    });
+    void h.start();
+    await settle();
+    h.runTurn();
+    await settle();
+
+    assert.equal(h.state().landState, 'needs_person');
+    const [needsPerson] = h.callsOf('markNeedsPersonActivity') as Array<{ reason: string }>;
+    assert.match(needsPerson!.reason, /push rejected/);
+    assert.equal(h.callsOf('clearActiveRunActivity').length, 1);
+    assert.equal(h.callsOf('reportToChiefActivity').length, 0);
+    assert.equal(h.state().turn, null);
+  });
+
+  it('discards the task mid-turn without reporting to Elena', async () => {
+    const step = deferred<SpecialistStepOutput>();
+    const h = taskHarness({
+      runSpecialistStepActivity: () => step.promise,
+      finalizeTurnActivity: async () => ({ landState: 'open', prNumber: null, report: { taskId: TASK } as unknown as WorkerReportDTO }),
+    });
+    const done = h.start();
+    await settle();
+    h.runTurn();
+    await settle();
+    assert.equal(h.state().turn?.status, 'RUNNING');
+
+    h.discard();
+    await done;
+
+    const [finalized] = h.callsOf('finalizeTurnActivity') as FinalizeTurnInput[];
+    assert.equal(finalized!.outcome, 'cancelled');
+    assert.equal(h.callsOf('reportToChiefActivity').length, 0);
+    assert.equal(h.callsOf('discardTaskActivity').length, 1);
+  });
+
+  it('pauses for MCP approvals and scopes each decision correctly', async () => {
+    const steps: SpecialistStepInput[] = [];
+    const script: SpecialistStepOutput[] = [
+      { outcome: 'awaiting_approval', changedPaths: [], model: 'm', pendingApproval: approvalRequest({ approvalId: 'a1', connectorId: 'gh', toolName: 'create_issue' }) },
+      { outcome: 'awaiting_approval', changedPaths: [], model: 'm', pendingApproval: approvalRequest({ approvalId: 'a2', connectorId: 'slack', toolName: 'post' }) },
+      { outcome: 'awaiting_approval', changedPaths: [], model: 'm', pendingApproval: approvalRequest({ approvalId: 'a3', connectorId: 'gh', toolName: 'delete_repo', riskClass: 'destructive' }) },
+      { outcome: 'awaiting_approval', changedPaths: [], model: 'm', pendingApproval: approvalRequest({ approvalId: 'a4', connectorId: 'gh', toolName: 'close_issue' }) },
+      { outcome: 'awaiting_approval', changedPaths: [], model: 'm', pendingApproval: approvalRequest({ approvalId: 'a5', connectorId: 'gh', toolName: 'merge' }) },
+      { outcome: 'completed', finalText: 'done', changedPaths: [], model: 'm' },
+    ];
+    const h = taskHarness({
+      runSpecialistStepActivity: async (input) => {
+        steps.push(input);
+        return script[steps.length - 1]!;
+      },
+    });
+    void h.start();
+    await settle();
+    h.runTurn();
+    await settle();
+
+    assert.equal(h.state().turn?.status, 'AWAITING_APPROVAL');
+    h.approval({ approvalId: 'stale', action: 'approve_once' });
+    await settle();
+    assert.equal(steps.length, 1, 'a decision for another request is ignored');
+    h.approval({ approvalId: 'a1', action: 'approve_once' });
+    await settle();
+    h.approval({ approvalId: 'a2', action: 'approve_turn' });
+    await settle();
+    h.approval({ approvalId: 'a3', action: 'approve_turn' });
+    await settle();
+    h.approval({ approvalId: 'a4', action: 'deny', reason: 'Leave issues open' });
+    await settle();
+    h.elapse(); // a5 times out
+    await settle();
+
+    assert.equal(steps.length, 6);
+    assert.deepEqual(steps[1]!.oneShotApprovedTools, ['gh:create_issue']);
+    assert.deepEqual(steps[2]!.oneShotApprovedTools, [], 'a one-shot approval is used once');
+    assert.deepEqual(steps[2]!.preApprovedTools, ['slack:post']);
+    assert.deepEqual(steps[3]!.oneShotApprovedTools, ['gh:delete_repo'], 'destructive tools are approved one call at a time');
+    assert.deepEqual(steps[3]!.preApprovedTools, ['slack:post']);
+    assert.match(steps[4]!.resumeNote ?? '', /denied.*Leave issues open/);
+    assert.match(steps[5]!.resumeNote ?? '', /timed out/);
+    assert.equal(h.state().turn, null);
+    assert.equal(h.callsOf('finalizeTurnActivity').length, 1);
+  });
+});
+
+describe('chief workflow', () => {
+  function chiefHarness() {
+    const turns: ChiefTurnInput[] = [];
+    const gate = { current: deferred<void>() };
+    let onInput: ((input: ChiefInput) => void) | null = null;
+    let onStop: ((turnId: string) => void) | null = null;
+    const waiters: Waiter[] = [];
+    let n = 0;
+    const activities: ChiefActivities = {
+      runChiefTurnActivity: async (input) => {
+        turns.push(input);
+        await gate.current.promise;
+      },
+    };
+    const recheck = () => {
+      for (const w of [...waiters]) {
+        if (w.predicate()) {
+          waiters.splice(waiters.indexOf(w), 1);
+          w.resolve(true);
+        }
+      }
+    };
+    const done = executeChiefWorkflow(
+      { ownerId: OWNER },
+      {
+        activities,
+        newTurnId: () => `turn_${++n}`,
+        onInput: (h) => {
+          onInput = h;
+        },
+        onStop: (h) => {
+          onStop = h;
+        },
+        wait: (predicate) =>
+          predicate() ? Promise.resolve(true) : new Promise((resolve) => waiters.push({ predicate, resolve })),
+        async runCancellable(fn) {
+          await fn();
+          return { cancelled: false };
+        },
+        cancelCurrent: () => {},
+        shouldContinueAsNew: () => false,
+        continueAsNew: () => Promise.reject(new Error('not used')),
+      },
+    );
+    return {
+      turns,
+      done,
+      send: (input: ChiefInput) => {
+        onInput?.(input);
+        recheck();
+      },
+      stop: (turnId: string) => onStop?.(turnId),
+      finishTurn: () => {
+        const finished = gate.current;
+        gate.current = deferred<void>();
+        finished.resolve();
+      },
+      elapse: () => {
+        for (const w of waiters.splice(0)) w.resolve(false);
+      },
+    };
+  }
+
+  const reportFor = (i: number): ChiefInput => ({
+    kind: 'worker_report',
+    report: { taskId: `task-${i}` } as unknown as WorkerReportDTO,
+  });
+
+  it('gives each human message its own turn and batches worker reports eight at a time', async () => {
+    const c = chiefHarness();
+    await settle();
+    c.send({ kind: 'human', turnId: 'h1', message: 'Plan the book' });
+    await settle();
+    for (let i = 1; i <= 10; i++) c.send(reportFor(i));
+    c.send({ kind: 'human', turnId: 'h2', message: 'Status?' });
+    c.send({ kind: 'human', turnId: 'h3', message: 'Never mind' });
+    c.stop('h3');
+
+    for (let i = 0; i < 4; i++) {
+      c.finishTurn();
+      await settle();
+    }
+    c.elapse();
+    await c.done;
+
+    assert.deepEqual(
+      c.turns.map((t) => (t.human ? `human:${t.turnId}` : `reports:${t.reports.length}`)),
+      ['human:h1', 'reports:8', 'reports:2', 'human:h2'],
+    );
+  });
+});
+
+describe('workflow contracts', () => {
+  it('classifies transient and permanent agent errors', () => {
+    assert.equal(isTransientAgentError(new Error('ECONNRESET while calling the model')), true);
     assert.equal(isTransientAgentError(new Error('HTTP 503 Service Unavailable')), true);
-    assert.equal(
-      isTransientAgentError(Object.assign(new Error('rate limit'), { status: 429 })),
-      true,
-    );
+    assert.equal(isTransientAgentError(Object.assign(new Error('rate limit'), { status: 429 })), true);
     assert.equal(isTransientAgentError(new Error('Invalid API key provided')), false);
-    assert.equal(
-      isTransientAgentError(Object.assign(new Error('Unauthorized'), { status: 401 })),
-      false,
-    );
+    assert.equal(isTransientAgentError(Object.assign(new Error('Unauthorized'), { status: 401 })), false);
     assert.equal(isTransientAgentError(new Error('MCP_CREDENTIAL_KEY must be configured')), false);
   });
 
-  it('builds deterministic tenant-scoped Temporal workflow IDs and exports pure workflow symbols', () => {
-    const wfA = buildTaskWorkflowId('owner-alpha', 'task_123');
-    const wfB = buildTaskWorkflowId('owner-alpha', 'task_123');
-    const wfOtherTenant = buildTaskWorkflowId('owner-beta', 'task_123');
-
-    assert.equal(wfA, wfB);
-    assert.notEqual(wfA, wfOtherTenant);
-    assert.equal(typeof AgentTaskWorkflow, 'function');
-    assert.equal(approvalSignal.name, 'approvalSignal');
-    assert.equal(steerSignal.name, 'steerSignal');
-    assert.equal(runStateQuery.name, 'runStateQuery');
+  it('builds tenant-scoped workflow ids', () => {
+    assert.equal(buildTaskWorkflowId('a', 't1'), buildTaskWorkflowId('a', 't1'));
+    assert.notEqual(buildTaskWorkflowId('a', 't1'), buildTaskWorkflowId('b', 't1'));
+    assert.notEqual(buildChiefWorkflowId('a'), buildChiefWorkflowId('b'));
   });
 
-  it('keeps packages/workflows/src/workflows.ts deterministic with zero Node I/O imports', () => {
-    const wfSourcePath = path.resolve(process.cwd(), 'packages/workflows/src/workflows.ts');
-    const src = fs.readFileSync(wfSourcePath, 'utf8');
-
-    const forbiddenModules = [
-      'node:fs',
-      "'fs'",
-      '"fs"',
-      'node:crypto',
-      "'crypto'",
-      '"crypto"',
-      'node:http',
-      "'http'",
-      '@dispatch/db',
-      '@dispatch/platform',
-      '@dispatch/runtime',
-    ];
-    for (const mod of forbiddenModules) {
-      assert.equal(
-        src.includes(mod),
-        false,
-        `Deterministic workflow file must never import ${mod}`,
-      );
+  it('keeps the workflow module free of Node I/O and service imports', () => {
+    const src = fs.readFileSync(path.resolve(process.cwd(), 'packages/workflows/src/workflows.ts'), 'utf8');
+    for (const mod of ['node:', "'fs'", "'crypto'", "'http'", '@dispatch/db', '@dispatch/platform', '@dispatch/runtime']) {
+      assert.equal(src.includes(mod), false, `workflows.ts must not import ${mod}`);
     }
-
-    assert.ok(src.includes("decision.action === 'approve_turn' && pending.riskClass !== 'destructive'"));
-    assert.ok(src.includes('CancellationScope.nonCancellable'));
   });
 
-  it('executes happy-path completion and always invokes clearActiveRunActivity inside nonCancellable finally', async () => {
-    const harness = createWorkflowHarness(async (step) => {
-      assert.equal(step.stepNumber, 1);
-      assert.equal(step.traceContext?.traceparent?.startsWith('00-'), true);
-      return {
-        outcome: 'completed',
-        model: 'qwen2.5-coder:7b',
-        deliverable: 'Checklist complete',
-        workspaceFiles: ['report.md'],
-      };
-    });
-
-    const finalState = await executeAgentTaskWorkflow(baseWorkflowInput(), harness.runtime);
-    assert.equal(finalState.status, 'COMPLETED');
-    assert.equal(finalState.stepCount, 1);
-    assert.deepEqual(finalState.workspaceFiles, ['report.md']);
-    assert.equal(harness.cleanupCalls.length, 1);
-    assert.deepEqual(harness.cleanupCalls[0], {
-      ownerId: 'owner-alpha',
-      taskId: 'task_101',
-      runId: 'run_wf_1',
-    });
-    assert.equal(harness.nonCancellableCalls, 1);
-  });
-
-  it('pauses for approval, enforces approve_once consumption, caches write approve_turn, and forces destructive tools to one-shot', async () => {
-    const harness = createWorkflowHarness(async (step) => {
-      if (step.stepNumber === 1) {
-        return {
-          outcome: 'awaiting_approval',
-          model: 'qwen2.5-coder:7b',
-          workspaceFiles: [],
-          pendingApproval: makeApproval({
-            approvalId: 'apr_write_once',
-            connectorId: 'conn_gh',
-            connectorName: 'GitHub',
-            toolName: 'create_issue',
-            riskClass: 'write',
-          }),
-        };
-      }
-      if (step.stepNumber === 2) {
-        return {
-          outcome: 'awaiting_approval',
-          model: 'qwen2.5-coder:7b',
-          workspaceFiles: ['issue.json'],
-          pendingApproval: makeApproval({
-            approvalId: 'apr_write_turn',
-            connectorId: 'conn_slack',
-            connectorName: 'Slack',
-            toolName: 'post_message',
-            riskClass: 'write',
-          }),
-        };
-      }
-      if (step.stepNumber === 3) {
-        return {
-          outcome: 'awaiting_approval',
-          model: 'qwen2.5-coder:7b',
-          workspaceFiles: ['issue.json'],
-          pendingApproval: makeApproval({
-            approvalId: 'apr_destructive',
-            connectorId: 'conn_gh',
-            connectorName: 'GitHub',
-            toolName: 'delete_repo',
-            riskClass: 'destructive',
-          }),
-        };
-      }
-      return {
-        outcome: 'completed',
-        model: 'qwen2.5-coder:7b',
-        deliverable: 'All steps verified',
-        workspaceFiles: ['issue.json', 'final.md'],
-      };
-    });
-
-    const wfPromise = executeAgentTaskWorkflow(baseWorkflowInput(), harness.runtime);
-
-    // Step 1 paused: verify AWAITING_APPROVAL via runStateQuery, ignore wrong approvalId, then send approve_once
-    await harness.waitUntilPaused();
-    assert.equal(harness.getState().status, 'AWAITING_APPROVAL');
-    assert.equal(harness.getState().pendingApproval?.approvalId, 'apr_write_once');
-    harness.sendApproval({ approvalId: 'wrong_id', action: 'approve_once' });
-    assert.equal(harness.getState().status, 'AWAITING_APPROVAL');
-    harness.sendApproval({ approvalId: 'apr_write_once', action: 'approve_once' });
-
-    // Step 2 paused: send steer mid-run + approve_turn for non-destructive write tool
-    await harness.waitUntilPaused();
-    assert.deepEqual(harness.stepInputs[1].oneShotApprovedTools, ['conn_gh:create_issue']);
-    assert.deepEqual(harness.stepInputs[1].preApprovedTools, []);
-    harness.sendSteer({ guidance: 'Prioritize latency metrics' });
-    harness.sendApproval({ approvalId: 'apr_write_turn', action: 'approve_turn' });
-
-    // Step 3 paused: approve_once from step 1 must be consumed; Slack write tool is in preApprovedTools;
-    // operator attempts approve_turn on destructive tool -> MUST be downgraded to one-shot!
-    await harness.waitUntilPaused();
-    assert.deepEqual(harness.stepInputs[2].oneShotApprovedTools, []);
-    assert.deepEqual(harness.stepInputs[2].preApprovedTools, ['conn_slack:post_message']);
-    assert.deepEqual(harness.stepInputs[2].pendingSteers, ['Prioritize latency metrics']);
-    harness.sendApproval({ approvalId: 'apr_destructive', action: 'approve_turn' });
-
-    const finalState = await wfPromise;
-    assert.equal(finalState.status, 'COMPLETED');
-    assert.equal(finalState.stepCount, 4);
-    assert.deepEqual(harness.stepInputs[3].oneShotApprovedTools, ['conn_gh:delete_repo']);
-    assert.deepEqual(harness.stepInputs[3].preApprovedTools, ['conn_slack:post_message']);
-    assert.equal(harness.cleanupCalls.length, 1);
-  });
-
-  it('handles operator deny guidance, approval timeout, and activity exception cleanup cleanly', async () => {
-    const harness = createWorkflowHarness(async (step) => {
-      if (step.stepNumber === 1) {
-        return {
-          outcome: 'awaiting_approval',
-          model: 'qwen2.5-coder:7b',
-          workspaceFiles: [],
-          pendingApproval: makeApproval({
-            approvalId: 'apr_deny_1',
-            connectorId: 'conn_gh',
-            connectorName: 'GitHub',
-            toolName: 'merge_pr',
-            riskClass: 'write',
-          }),
-        };
-      }
-      if (step.stepNumber === 2) {
-        return {
-          outcome: 'awaiting_approval',
-          model: 'qwen2.5-coder:7b',
-          workspaceFiles: [],
-          pendingApproval: makeApproval({
-            approvalId: 'apr_timeout_2',
-            connectorId: 'conn_gh',
-            connectorName: 'GitHub',
-            toolName: 'deploy_prod',
-            riskClass: 'destructive',
-          }),
-        };
-      }
-      throw new Error('Upstream LLM unreachable');
-    });
-
-    const wfPromise = executeAgentTaskWorkflow(baseWorkflowInput(), harness.runtime);
-
-    await harness.waitUntilPaused();
-    harness.sendApproval({
-      approvalId: 'apr_deny_1',
-      action: 'deny',
-      reason: 'Wait for QA signoff first',
-    });
-
-    await harness.waitUntilPaused();
-    assert.ok(harness.stepInputs[1].resumeNote?.includes('Wait for QA signoff first'));
-    assert.deepEqual(harness.stepInputs[1].oneShotApprovedTools, []);
-    assert.deepEqual(harness.stepInputs[1].preApprovedTools, []);
-    harness.triggerApprovalTimeout();
-
-    const finalState = await wfPromise;
-    assert.ok(harness.stepInputs[2].resumeNote?.includes('timed out'));
-    assert.equal(finalState.status, 'FAILED');
-    assert.equal(finalState.lastError, 'Upstream LLM unreachable');
-    assert.equal(harness.cleanupCalls.length, 1);
-    assert.equal(harness.nonCancellableCalls, 1);
-  });
-
-  it('verifies pre-bundled Temporal workflow artifact parses cleanly when present', () => {
-    const bundlePath = path.resolve(
-      process.cwd(),
-      'packages/workflows/dist/temporal-workflow-bundle.js',
-    );
+  it('parses the pre-bundled workflow artifact when present', () => {
+    const bundlePath = path.resolve(process.cwd(), 'packages/workflows/dist/temporal-workflow-bundle.js');
     if (!fs.existsSync(bundlePath)) return;
-
     const code = fs.readFileSync(bundlePath, 'utf8');
-    assert.ok(code.length > 500, 'Workflow bundle should be non-trivial compiled JS');
+    assert.ok(code.length > 500);
     assert.doesNotThrow(() => new vm.Script(code, { filename: 'temporal-workflow-bundle.js' }));
   });
 });

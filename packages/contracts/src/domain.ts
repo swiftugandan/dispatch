@@ -81,6 +81,66 @@ export const ACTOR_ROSTER: Record<ActorId, ActorMeta> = {
   },
 };
 
+/** What one task may change, checked at every checkpoint. */
+export interface ProjectLimitsDTO {
+  maxChangedFiles: number;
+  maxAddedBytes: number;
+  maxFileBytes: number;
+  /** Largest working tree a task may check out. */
+  maxCheckoutBytes: number;
+  maxCheckoutFiles: number;
+}
+
+export const DEFAULT_PROJECT_LIMITS: ProjectLimitsDTO = {
+  maxChangedFiles: 40,
+  maxAddedBytes: 2 * 1024 * 1024,
+  maxFileBytes: 512 * 1024,
+  maxCheckoutBytes: 200 * 1024 * 1024,
+  maxCheckoutFiles: 20_000,
+};
+
+export type ProjectKind = 'general' | 'code' | 'writing' | 'research';
+export type LandMode = 'on_ready' | 'on_approval';
+export type CodeHostKind = 'forgejo' | 'github';
+
+export interface ProjectDTO {
+  id: string;
+  name: string;
+  kind: ProjectKind;
+  host: CodeHostKind;
+  /** `owner/name` on the code host. */
+  repo: string;
+  /** Link to the repository in the host's web UI. */
+  webUrl: string;
+  defaultBranch: string;
+  landMode: LandMode;
+  /** CI status contexts that must pass, in addition to Elena's review. Globs allowed. */
+  requiredChecks: string[];
+  limits: ProjectLimitsDTO;
+  isDefault: boolean;
+}
+
+/** Where a task's change stands on its way into the project. */
+export type TaskLandState =
+  | 'open'
+  | 'ready'
+  /** Elena approved; on a project that waits for a person, the change waits for one. */
+  | 'awaiting_person'
+  | 'landing'
+  | 'landed'
+  | 'conflicted'
+  | 'check_failed'
+  | 'needs_person'
+  | 'no_changes'
+  | 'discarded';
+
+export interface TaskCheckSummaryDTO {
+  total: number;
+  passed: number;
+  pending: number;
+  failed: string[];
+}
+
 export interface BoardTaskDTO {
   id: string;
   code: string;
@@ -94,6 +154,21 @@ export interface BoardTaskDTO {
   chiefNotes: string;
   revisionCount: number;
   order: number;
+  projectId?: string | null;
+  /** The task this one builds on, until that task lands. */
+  dependsOnTaskId?: string | null;
+  /** The plan card this task is a step of. A card with steps is a plan and has no work of its own. */
+  parentTaskId?: string | null;
+  landState?: TaskLandState;
+  prNumber?: number | null;
+  changeSummary?: string;
+  checks?: TaskCheckSummaryDTO | null;
+  needsPersonReason?: string;
+  touchedPaths?: string[];
+  /** When a running specialist last saved its work (ISO time), for "Saved 3 s ago". */
+  savedAt?: string | null;
+  /** Link to the task's pull request on the code host. */
+  prUrl?: string | null;
 }
 
 export const VALIDATION_LIMITS = {
@@ -138,7 +213,7 @@ export const DEFAULT_AGENT_INSTRUCTIONS: Record<ActorId, string> = {
   devon:
     'You are Devon, the Builder on Dispatch. Produce concrete drafts, copy, implementation steps, and runnable code. Build directly on peer research or architecture specs and verify code inside the isolated workspace.',
   nadia:
-    'You are Nadia, the Editorial & QA Reviewer on Dispatch. Audit deliverables rigorously for gaps, clarity, risk, edge cases, factual accuracy, and acceptance criteria. Cross-check peer cards and verify cited claims.',
+    'You are Nadia, the Editorial & QA Reviewer on Dispatch. Audit deliverables rigorously for gaps, clarity, risk, edge cases, factual accuracy, and acceptance criteria. Cross-check peer cards and verify cited claims. When you review the work of another specialist, report each finding with where it is and what is expected; do not fix it yourself, because its owner or the right specialist does that.',
 };
 
 export const LOCAL_MODEL_CATALOG: Array<{

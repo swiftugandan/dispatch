@@ -1,7 +1,5 @@
 import { spawn } from 'child_process';
-import crypto from 'crypto';
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import {
   ALLOWED_COMMAND_LIST,
@@ -14,16 +12,21 @@ import {
   sandboxExecDurationSeconds,
   withSpan,
   type SandboxRuntimeMode,
-  type StoredFileListing,
-  type StoredFilePreview,
-  type WorkspaceObjectStore,
+  type WorkspaceFileListing,
+  type WorkspaceFilePreview,
 } from '@dispatch/platform';
 import { prepareUnkernelImage } from './unkernelImage.js';
 
+/**
+ * Runs an agent's file operations and programs against a working directory that the caller
+ * prepared (a checked-out git tree). The session never copies files anywhere else: saving the
+ * work is the caller's job, which keeps the sandbox free of storage credentials.
+ */
 export interface SandboxSession {
   readonly runtime: SandboxRuntimeMode;
-  listFiles(): Promise<StoredFileListing>;
-  readFile(relPath: string): Promise<StoredFilePreview>;
+  readonly workDir: string;
+  listFiles(): Promise<WorkspaceFileListing>;
+  readFile(relPath: string): Promise<WorkspaceFilePreview>;
   writeFile(
     relPath: string,
     content: string,
@@ -42,14 +45,17 @@ export interface SandboxSession {
     timeoutMs?: number,
     signal?: AbortSignal,
   ): Promise<CommandRunResult>;
-  syncToObjectStore(): Promise<string[]>;
+  /** Stops the sandbox's compute. The working directory stays; its owner removes it. */
   dispose(): Promise<void>;
 }
 
 export interface SandboxExecutor {
   readonly runtime: SandboxRuntimeMode;
-  openSession(ownerId: string, taskId: string): Promise<SandboxSession>;
+  openSession(workDir: string): Promise<SandboxSession>;
 }
+
+/** Most entries `listFiles` returns; larger trees report `truncated`. */
+export const MAX_LISTED_FILES = 2000;
 
 const ALLOWED_COMMANDS = new Set(ALLOWED_COMMAND_LIST);
 
@@ -81,25 +87,25 @@ function walkEphemeralDir(
   rootDir: string,
   currentDir: string,
   acc: Map<string, { full: string; size: number; mtimeIso: string }>,
+  limit = Number.POSITIVE_INFINITY,
 ): void {
   if (!fs.existsSync(currentDir)) return;
-  const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+  const entries = fs
+    .readdirSync(currentDir, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
+    if (acc.size >= limit) return;
     if (entry.name === '.git') continue;
     if (entry.isSymbolicLink()) continue;
     const full = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
-      walkEphemeralDir(rootDir, full, acc);
+      walkEphemeralDir(rootDir, full, acc, limit);
     } else if (entry.isFile()) {
       const st = fs.statSync(full);
       const rel = path.relative(rootDir, full).split(path.sep).join('/');
       acc.set(rel, { full, size: st.size, mtimeIso: st.mtime.toISOString() });
     }
   }
-}
-
-function sha256Buffer(buf: Buffer): string {
-  return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
 function resolveInsideEphemeral(rootReal: string, relPath: string): string {
@@ -109,56 +115,6 @@ function resolveInsideEphemeral(rootReal: string, relPath: string): string {
     throw new Error('Path traversal outside the task workspace is blocked.');
   }
   return full;
-}
-
-async function hydrateFromStore(
-  objectStore: WorkspaceObjectStore,
-  ownerId: string,
-  taskId: string,
-  rootReal: string,
-): Promise<Map<string, string>> {
-  const baselineHashes = new Map<string, string>();
-  const listing = await objectStore.listFiles(ownerId, taskId);
-  for (const file of listing.files) {
-    const cleanRel = normalizeWorkspaceRelPath(file.path);
-    const { buffer } = await objectStore.readFileBuffer(ownerId, taskId, cleanRel);
-    const target = resolveInsideEphemeral(rootReal, cleanRel);
-    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(target, buffer, { mode: 0o600 });
-    baselineHashes.set(cleanRel, sha256Buffer(buffer));
-  }
-  return baselineHashes;
-}
-
-async function syncBackToStore(
-  objectStore: WorkspaceObjectStore,
-  ownerId: string,
-  taskId: string,
-  rootReal: string,
-  baselineHashes: Map<string, string>,
-): Promise<string[]> {
-  const currentFiles = new Map<string, { full: string; size: number; mtimeIso: string }>();
-  walkEphemeralDir(rootReal, rootReal, currentFiles);
-
-  for (const prevPath of baselineHashes.keys()) {
-    if (!currentFiles.has(prevPath)) {
-      await objectStore.deleteFile(ownerId, taskId, prevPath).catch(() => {});
-    }
-  }
-
-  const synced: string[] = [];
-  for (const [relPath, meta] of currentFiles.entries()) {
-    if (meta.size > WORKSPACE_LIMITS.maxFileWriteBytes) continue;
-    const buf = fs.readFileSync(meta.full);
-    const hash = sha256Buffer(buf);
-    if (baselineHashes.get(relPath) !== hash) {
-      await objectStore.writeFile(ownerId, taskId, relPath, buf);
-      baselineHashes.set(relPath, hash);
-    }
-    synced.push(relPath);
-  }
-  synced.sort();
-  return synced;
 }
 
 function buildScrubbedEnv(workDir: string): NodeJS.ProcessEnv {
@@ -210,11 +166,7 @@ function validateArgsForNodeSandbox(workDirReal: string, cmd: string, args: stri
 
 function createEphemeralBaseSession(opts: {
   runtime: SandboxRuntimeMode;
-  ownerId: string;
-  taskId: string;
   workDirReal: string;
-  baselineHashes: Map<string, string>;
-  objectStore: WorkspaceObjectStore;
   execInSandbox: (
     command: string,
     args: string[],
@@ -223,13 +175,14 @@ function createEphemeralBaseSession(opts: {
   ) => Promise<CommandRunResult>;
   onDisposeExtra?: () => Promise<void>;
 }): SandboxSession {
-  const { runtime, ownerId, taskId, workDirReal, baselineHashes, objectStore, execInSandbox } =
-    opts;
+  const { runtime, workDirReal, execInSandbox } = opts;
   let disposed = false;
 
-  const listFiles = async (): Promise<StoredFileListing> => {
+  const listFiles = async (): Promise<WorkspaceFileListing> => {
     const current = new Map<string, { full: string; size: number; mtimeIso: string }>();
-    walkEphemeralDir(workDirReal, workDirReal, current);
+    walkEphemeralDir(workDirReal, workDirReal, current, MAX_LISTED_FILES + 1);
+    const truncated = current.size > MAX_LISTED_FILES;
+    if (truncated) current.delete(Array.from(current.keys()).pop() as string);
     let totalBytes = 0;
     const files = Array.from(current.entries())
       .map(([rel, meta]) => {
@@ -237,16 +190,10 @@ function createEphemeralBaseSession(opts: {
         return { path: rel, size: meta.size, updatedAt: meta.mtimeIso };
       })
       .sort((a, b) => a.path.localeCompare(b.path));
-    return {
-      files,
-      totalBytes,
-      maxBytes: WORKSPACE_LIMITS.maxTotalBytes,
-      fileCount: files.length,
-      maxFiles: WORKSPACE_LIMITS.maxFiles,
-    };
+    return { files, totalBytes, fileCount: files.length, truncated };
   };
 
-  const readFile = async (relPath: string): Promise<StoredFilePreview> => {
+  const readFile = async (relPath: string): Promise<WorkspaceFilePreview> => {
     const cleanRel = normalizeWorkspaceRelPath(relPath);
     const full = resolveInsideEphemeral(workDirReal, cleanRel);
     if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
@@ -275,14 +222,10 @@ function createEphemeralBaseSession(opts: {
     if (bytes.byteLength > WORKSPACE_LIMITS.maxFileWriteBytes) {
       throw new Error(`File exceeds ${WORKSPACE_LIMITS.maxFileWriteBytes} byte limit.`);
     }
+    // How much a task may change overall is checked when the work is saved (project limits).
     const existed = fs.existsSync(full);
-    const listing = await listFiles();
-    const prevSize = existed ? fs.statSync(full).size : 0;
-    if (!existed && listing.fileCount >= WORKSPACE_LIMITS.maxFiles) {
-      throw new Error(`Workspace file limit (${WORKSPACE_LIMITS.maxFiles}) reached.`);
-    }
-    if (listing.totalBytes - prevSize + bytes.byteLength > WORKSPACE_LIMITS.maxTotalBytes) {
-      throw new Error('Workspace total storage quota (5 MB) exceeded.');
+    if (existed && fs.lstatSync(full).isSymbolicLink()) {
+      throw new Error(`Refusing to write through a symbolic link: ${cleanRel}`);
     }
     fs.mkdirSync(path.dirname(full), { recursive: true, mode: 0o700 });
     fs.writeFileSync(full, bytes, { mode: 0o600 });
@@ -352,59 +295,55 @@ function createEphemeralBaseSession(opts: {
       typescript: 'script.ts',
     };
     const targetRel = (filename?.trim() || defaultName[language]).replace(/^\/+/, '');
+    // The script runs from the project folder so it can import project code, but it is scratch:
+    // a file it created is removed afterwards, so it never becomes part of the project's change.
     const saved = await writeFile(targetRel, code);
     let result: CommandRunResult;
-    if (language === 'javascript') {
-      result = await runCommand('node', [saved.path], timeoutMs, signal);
-    } else if (language === 'typescript') {
-      result = await runCommand('node', ['--experimental-strip-types', saved.path], timeoutMs, signal);
-    } else {
-      result = await runCommand('python3', [saved.path], timeoutMs, signal);
+    try {
+      if (language === 'javascript') {
+        result = await runCommand('node', [saved.path], timeoutMs, signal);
+      } else if (language === 'typescript') {
+        result = await runCommand('node', ['--experimental-strip-types', saved.path], timeoutMs, signal);
+      } else {
+        result = await runCommand('python3', [saved.path], timeoutMs, signal);
+      }
+    } finally {
+      if (saved.created) await deleteFile(saved.path).catch(() => undefined);
     }
     return { ...result, file: saved.path };
-  };
-
-  const syncToObjectStore = async (): Promise<string[]> => {
-    return syncBackToStore(objectStore, ownerId, taskId, workDirReal, baselineHashes);
   };
 
   const dispose = async (): Promise<void> => {
     if (disposed) return;
     disposed = true;
     await opts.onDisposeExtra?.().catch(() => {});
-    try {
-      fs.rmSync(workDirReal, { recursive: true, force: true });
-    } catch {
-      // ignore cleanup errors
-    }
   };
 
   return {
     runtime,
+    workDir: workDirReal,
     listFiles,
     readFile,
     writeFile,
     deleteFile,
     runCode,
     runCommand,
-    syncToObjectStore,
     dispose,
   };
 }
 
+function resolveWorkDir(workDir: string): string {
+  if (!fs.existsSync(workDir) || !fs.statSync(workDir).isDirectory()) {
+    throw new Error(`Sandbox working directory does not exist: ${workDir}`);
+  }
+  return fs.realpathSync(workDir);
+}
+
 export class NodeSandboxExecutor implements SandboxExecutor {
   readonly runtime: SandboxRuntimeMode = 'node';
-  private readonly objectStore: WorkspaceObjectStore;
 
-  constructor(objectStore: WorkspaceObjectStore) {
-    this.objectStore = objectStore;
-  }
-
-  async openSession(ownerId: string, taskId: string): Promise<SandboxSession> {
-    const rawDir = path.resolve(os.tmpdir(), `dispatch-run-${crypto.randomUUID()}`);
-    fs.mkdirSync(rawDir, { recursive: true, mode: 0o700 });
-    const workDirReal = fs.realpathSync(rawDir);
-    const baselineHashes = await hydrateFromStore(this.objectStore, ownerId, taskId, workDirReal);
+  async openSession(workDir: string): Promise<SandboxSession> {
+    const workDirReal = resolveWorkDir(workDir);
 
     const execInSandbox = (
       cmd: string,
@@ -510,34 +449,21 @@ export class NodeSandboxExecutor implements SandboxExecutor {
       });
     };
 
-    return createEphemeralBaseSession({
-      runtime: 'node',
-      ownerId,
-      taskId,
-      workDirReal,
-      baselineHashes,
-      objectStore: this.objectStore,
-      execInSandbox,
-    });
+    return createEphemeralBaseSession({ runtime: 'node', workDirReal, execInSandbox });
   }
 }
 
 export class UnkernelSandboxExecutor implements SandboxExecutor {
   readonly runtime: SandboxRuntimeMode = 'unkernel';
-  private readonly objectStore: WorkspaceObjectStore;
   private readonly imageDir: string | undefined;
   private warnedNoImage = false;
 
-  constructor(objectStore: WorkspaceObjectStore, opts: { imageDir?: string } = {}) {
-    this.objectStore = objectStore;
+  constructor(opts: { imageDir?: string } = {}) {
     this.imageDir = opts.imageDir;
   }
 
-  async openSession(ownerId: string, taskId: string): Promise<SandboxSession> {
-    const rawDir = path.resolve(os.tmpdir(), `dispatch-uk-${crypto.randomUUID()}`);
-    fs.mkdirSync(rawDir, { recursive: true, mode: 0o700 });
-    const workDirReal = fs.realpathSync(rawDir);
-    const baselineHashes = await hydrateFromStore(this.objectStore, ownerId, taskId, workDirReal);
+  async openSession(workDir: string): Promise<SandboxSession> {
+    const workDirReal = resolveWorkDir(workDir);
 
     let vmPromise: Promise<{
       exec: (
@@ -667,11 +593,7 @@ export class UnkernelSandboxExecutor implements SandboxExecutor {
 
     return createEphemeralBaseSession({
       runtime: 'unkernel',
-      ownerId,
-      taskId,
       workDirReal,
-      baselineHashes,
-      objectStore: this.objectStore,
       execInSandbox,
       onDisposeExtra: async () => {
         if (!vmPromise) return;
@@ -685,11 +607,10 @@ export class UnkernelSandboxExecutor implements SandboxExecutor {
 
 export function createSandboxExecutor(
   runtime: SandboxRuntimeMode,
-  objectStore: WorkspaceObjectStore,
   opts: { imageDir?: string } = {},
 ): SandboxExecutor {
   if (runtime === 'node') {
-    return new NodeSandboxExecutor(objectStore);
+    return new NodeSandboxExecutor();
   }
-  return new UnkernelSandboxExecutor(objectStore, opts);
+  return new UnkernelSandboxExecutor(opts);
 }

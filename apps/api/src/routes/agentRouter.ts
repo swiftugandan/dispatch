@@ -1,9 +1,11 @@
 import { Router, type NextFunction, type RequestHandler, type Response } from 'express';
+import { z } from 'zod';
 import {
   agentRunRequestSchema,
   chiefChatRequestSchema,
+  chiefStopRequestSchema,
   steerAgentRequestSchema,
-  type WorkerActorId,
+  taskIdParamSchema,
 } from '@dispatch/contracts';
 import {
   sseActiveConnections,
@@ -33,9 +35,9 @@ const asyncRoute =
     void fn(req as AuthenticatedRequest, res, next).catch(next);
   };
 
+/** The worker closes every turn's stream with `run_finished`, however the turn ended. */
 function isTerminalRunEvent(payload: Record<string, unknown>): boolean {
-  const t = payload.type;
-  return t === 'done' || t === 'error';
+  return payload.type === 'run_finished';
 }
 
 async function bridgeRedisRunStreamToSse(opts: {
@@ -111,11 +113,34 @@ export function createAgentRouter(deps: AgentRouterDeps): Router {
     }),
     validateBody(chiefChatRequestSchema),
     asyncRoute(async (req, res) => {
-      await deps.chiefChatService.streamTurn(
-        req.user!.uid,
-        req.body as Record<string, unknown>,
+      const { message } = req.body as z.infer<typeof chiefChatRequestSchema>;
+      const { turnId } = await deps.chiefChatService.sendMessage(req.user!.uid, message);
+      await bridgeRedisRunStreamToSse({
+        coord: deps.agentRunService.getCoordinationStore()!,
+        runId: turnId,
+        lastEventId: null,
+        req,
         res,
-      );
+      });
+    }),
+  );
+
+  router.post(
+    '/api/chief/stop',
+    deps.authMiddleware,
+    validateBody(chiefStopRequestSchema),
+    asyncRoute(async (req, res) => {
+      const { turnId } = req.body as z.infer<typeof chiefStopRequestSchema>;
+      await deps.chiefChatService.stopTurn(req.user!.uid, turnId);
+      res.status(202).json({ ok: true });
+    }),
+  );
+
+  router.get(
+    '/api/chief/active',
+    deps.authMiddleware,
+    asyncRoute(async (req, res) => {
+      res.json({ ok: true, turn: await deps.chiefChatService.activeTurn(req.user!.uid) });
     }),
   );
 
@@ -132,11 +157,7 @@ export function createAgentRouter(deps: AgentRouterDeps): Router {
     asyncRoute(async (req, res) => {
       const { runId } = await deps.agentRunService.startSpecialistRun(
         req.user!.uid,
-        req.body as Record<string, unknown> & {
-          task: { id: string };
-          actorId: WorkerActorId;
-          model?: string;
-        },
+        req.body as z.infer<typeof agentRunRequestSchema>,
       );
       const coord = deps.agentRunService.getCoordinationStore()!;
       await bridgeRedisRunStreamToSse({
@@ -146,6 +167,17 @@ export function createAgentRouter(deps: AgentRouterDeps): Router {
         req,
         res,
       });
+    }),
+  );
+
+  router.post(
+    '/api/agent/stop',
+    deps.authMiddleware,
+    validateBody(z.object({ taskId: taskIdParamSchema })),
+    asyncRoute(async (req, res) => {
+      const { taskId } = req.body as { taskId: string };
+      const stopped = await deps.agentRunService.stopRun(req.user!.uid, taskId);
+      res.status(202).json({ ok: true, stopped });
     }),
   );
 

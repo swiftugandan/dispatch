@@ -1,11 +1,10 @@
 export const WORKSPACE_LIMITS = {
   maxFileWriteBytes: 256 * 1024, // 256 KB per file write
   maxPreviewBytes: 128 * 1024, // 128 KB preview read
-  maxTotalBytes: 5 * 1024 * 1024, // 5 MB total per task workspace
-  maxFiles: 60,
   maxStdoutBytes: 64 * 1024,
   defaultTimeoutMs: 10_000,
-  maxTimeoutMs: 20_000,
+  // Long enough for a project's own test suite, which often starts a process per test.
+  maxTimeoutMs: 120_000,
   maxArgs: 48,
 } as const;
 

@@ -1,17 +1,15 @@
 import crypto from 'crypto';
-import path from 'path';
 import {
   DEFAULT_WORKSPACE_SETTINGS,
-  WORKSPACE_LIMITS,
-  assertValidTaskId,
+  formatTaskCode,
+  taskNumberOf,
   type ActorId,
   type AgentOverrideDTO,
-  type AgentTaskWorkflowInput,
-  type AgentTaskWorkflowState,
-  type ApprovalSignalPayload,
   type BoardTaskDTO,
+  type ChiefInput,
   type LogKind,
   type McpConnectorDTO,
+  type TaskWorkflowState,
   type WorkspaceSettingsDTO,
 } from '@dispatch/contracts';
 import type {
@@ -20,28 +18,20 @@ import type {
   DatabaseStore,
   EncryptedVaultRow,
   LocalUserRecord,
+  NewProjectRecord,
+  ProjectRecord,
   SessionRecord,
+  TaskGitRecord,
   TaskLogRecord,
 } from '@dispatch/db';
 import {
-  isProbablyBinary,
   loadServerConfig,
-  normalizeWorkspaceRelPath,
   type BoardEventPayload,
   type CoordinationStore,
   type ServerConfig,
-  type StoredFileBuffer,
-  type StoredFileEntry,
-  type StoredFileListing,
-  type StoredFilePreview,
   type StreamEventEntry,
-  type WorkspaceObjectStore,
 } from '@dispatch/platform';
-import {
-  WorkflowAlreadyRunningError,
-  buildTaskWorkflowId,
-  type TemporalOrchestrator,
-} from '@dispatch/runtime';
+import type { TaskSignals, TemporalOrchestrator } from '@dispatch/runtime';
 
 export function createTestConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
   const base = loadServerConfig({
@@ -59,7 +49,6 @@ export function createTestConfig(overrides: Partial<ServerConfig> = {}): ServerC
     DATABASE_URL: 'postgres://fake/dispatch',
     REDIS_URL: 'redis://fake:6379',
     TEMPORAL_ADDRESS: 'fake:7233',
-    OBJECT_STORAGE_BUCKET: 'dispatch-workspaces',
     METRICS_PORT: '0',
   });
   return { ...base, ...overrides };
@@ -72,11 +61,14 @@ export class FakeDatabaseStore implements DatabaseStore {
   settings = new Map<string, WorkspaceSettingsDTO>();
   agentOverrides = new Map<string, Partial<Record<ActorId, AgentOverrideDTO>>>();
   tasks = new Map<string, Map<string, BoardTaskDTO>>();
+  private readonly taskCounters = new Map<string, number>();
   taskLogs = new Map<string, TaskLogRecord[]>();
   messages = new Map<string, ChiefMessageRecord[]>();
   checkpoints = new Map<string, { bytes: Uint8Array; updatedAt: string }>();
   mcpConnectors = new Map<string, Map<string, McpConnectorDTO>>();
   vaultRows = new Map<string, EncryptedVaultRow>();
+  projects = new Map<string, ProjectRecord>();
+  taskGit = new Map<string, TaskGitRecord>();
 
   async migrate(): Promise<void> {}
   async ping(): Promise<boolean> {
@@ -210,14 +202,64 @@ export class FakeDatabaseStore implements DatabaseStore {
     if (existing) delete existing[actorId];
   }
 
+  private gitFor(ownerId: string, taskId: string): TaskGitRecord {
+    const key = `${ownerId}:${taskId}`;
+    let git = this.taskGit.get(key);
+    if (!git) {
+      git = {
+        taskId,
+        projectId: null,
+        dependsOnTaskId: null,
+        parentTaskId: null,
+        branch: null,
+        prNumber: null,
+        baseSha: null,
+        branchSha: null,
+        wipSha: null,
+        savedAt: null,
+        activeAttempt: null,
+        landState: 'open',
+        touchedPaths: [],
+        changeSummary: '',
+        mergeCommitSha: null,
+        checkSummary: null,
+        seenCommentIds: [],
+        needsPersonReason: '',
+      };
+      this.taskGit.set(key, git);
+    }
+    return git;
+  }
+
+  /** The task as the Postgres store returns it: board fields plus its change's state. */
+  private withGit(ownerId: string, task: BoardTaskDTO): BoardTaskDTO {
+    const git = this.gitFor(ownerId, task.id);
+    return {
+      ...task,
+      projectId: git.projectId,
+      dependsOnTaskId: git.dependsOnTaskId,
+      parentTaskId: git.parentTaskId,
+      landState: git.landState,
+      prNumber: git.prNumber,
+      changeSummary: git.changeSummary,
+      checks: git.checkSummary,
+      needsPersonReason: git.needsPersonReason,
+      touchedPaths: [...git.touchedPaths],
+      savedAt: git.savedAt ? git.savedAt.toISOString() : null,
+    };
+  }
+
   async listTasks(ownerId: string): Promise<BoardTaskDTO[]> {
     const map = this.tasks.get(ownerId);
     if (!map) return [];
-    return Array.from(map.values()).sort((a, b) => a.order - b.order);
+    return Array.from(map.values())
+      .sort((a, b) => a.order - b.order)
+      .map((t) => this.withGit(ownerId, t));
   }
 
   async getTask(ownerId: string, taskId: string): Promise<BoardTaskDTO | null> {
-    return this.tasks.get(ownerId)?.get(taskId) ?? null;
+    const task = this.tasks.get(ownerId)?.get(taskId);
+    return task ? this.withGit(ownerId, task) : null;
   }
 
   async createTask(
@@ -230,9 +272,20 @@ export class FakeDatabaseStore implements DatabaseStore {
       this.tasks.set(ownerId, map);
     }
     const id = task.id?.trim() || `task_${crypto.randomBytes(6).toString('hex')}`;
-    const full: BoardTaskDTO = { ...task, id };
+    const last = this.taskCounters.get(ownerId) ?? 0;
+    const requested = task.code ? taskNumberOf(task.code) : 0;
+    const issued = Math.max(last + 1, requested);
+    this.taskCounters.set(ownerId, issued);
+    const full: BoardTaskDTO = { ...task, id, code: formatTaskCode(issued) };
     map.set(id, full);
-    return { ...full };
+    if (task.projectId !== undefined) this.gitFor(ownerId, id).projectId = task.projectId;
+    if (task.dependsOnTaskId) this.gitFor(ownerId, id).dependsOnTaskId = task.dependsOnTaskId;
+    if (task.parentTaskId) this.gitFor(ownerId, id).parentTaskId = task.parentTaskId;
+    return this.withGit(ownerId, full);
+  }
+
+  async lastIssuedTaskNumber(ownerId: string): Promise<number> {
+    return this.taskCounters.get(ownerId) ?? 0;
   }
 
   async updateTask(
@@ -245,11 +298,89 @@ export class FakeDatabaseStore implements DatabaseStore {
     if (!map || !existing) return null;
     const merged: BoardTaskDTO = { ...existing, ...patch, id: taskId };
     map.set(taskId, merged);
-    return { ...merged };
+    if (patch.projectId !== undefined) this.gitFor(ownerId, taskId).projectId = patch.projectId;
+    return this.withGit(ownerId, merged);
   }
 
   async deleteTask(ownerId: string, taskId: string): Promise<boolean> {
+    this.taskGit.delete(`${ownerId}:${taskId}`);
     return this.tasks.get(ownerId)?.delete(taskId) ?? false;
+  }
+
+  async listProjects(ownerId: string): Promise<ProjectRecord[]> {
+    return Array.from(this.projects.values())
+      .filter((p) => p.ownerId === ownerId)
+      .sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+  }
+
+  async getProject(ownerId: string, projectId: string): Promise<ProjectRecord | null> {
+    const project = this.projects.get(projectId);
+    return project && project.ownerId === ownerId ? { ...project } : null;
+  }
+
+  async getDefaultProject(ownerId: string): Promise<ProjectRecord | null> {
+    return (await this.listProjects(ownerId)).find((p) => p.isDefault) ?? null;
+  }
+
+  async createProject(ownerId: string, project: NewProjectRecord): Promise<ProjectRecord> {
+    if (project.isDefault && (await this.getDefaultProject(ownerId))) {
+      throw new Error('duplicate key value violates unique constraint "uq_projects_owner_default"');
+    }
+    const full: ProjectRecord = { ...project, id: project.id ?? `proj_${crypto.randomBytes(6).toString('hex')}`, ownerId };
+    this.projects.set(full.id, full);
+    return { ...full };
+  }
+
+  async updateProject(
+    ownerId: string,
+    projectId: string,
+    patch: Partial<Pick<ProjectRecord, 'name' | 'landMode' | 'requiredChecks' | 'limits' | 'kind'>>,
+  ): Promise<ProjectRecord | null> {
+    const existing = await this.getProject(ownerId, projectId);
+    if (!existing) return null;
+    const updated = { ...existing, ...patch };
+    this.projects.set(projectId, updated);
+    return { ...updated };
+  }
+
+  async getTaskGit(ownerId: string, taskId: string): Promise<TaskGitRecord | null> {
+    if (!this.tasks.get(ownerId)?.has(taskId)) return null;
+    const git = this.gitFor(ownerId, taskId);
+    return { ...git, touchedPaths: [...git.touchedPaths], seenCommentIds: [...git.seenCommentIds] };
+  }
+
+  async updateTaskGit(
+    ownerId: string,
+    taskId: string,
+    patch: Partial<Omit<TaskGitRecord, 'taskId'>>,
+    opts: { expectAttempt?: string } = {},
+  ): Promise<boolean> {
+    if (!this.tasks.get(ownerId)?.has(taskId)) return false;
+    const git = this.gitFor(ownerId, taskId);
+    if (opts.expectAttempt !== undefined && git.activeAttempt !== opts.expectAttempt) return false;
+    const defined = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
+    Object.assign(git, defined);
+    return true;
+  }
+
+  async listOpenProjectTasks(ownerId: string, projectId: string): Promise<Array<BoardTaskDTO & { touchedPaths: string[] }>> {
+    return (await this.listTasks(ownerId))
+      .filter((t) => t.projectId === projectId)
+      .filter((t) => !['landed', 'no_changes', 'discarded'].includes(t.landState ?? 'open'))
+      .filter((t) => (t.touchedPaths ?? []).length > 0 || t.column === 'in_progress')
+      .map((t) => ({ ...t, touchedPaths: t.touchedPaths ?? [] }));
+  }
+
+  async findProjectByRepo(host: string, repo: string): Promise<ProjectRecord | null> {
+    return Array.from(this.projects.values()).find((p) => p.host === host && p.repo === repo) ?? null;
+  }
+
+  async findTaskByChange(projectId: string, change: { branch?: string; prNumber?: number }): Promise<string | null> {
+    for (const [key, git] of this.taskGit) {
+      if (git.projectId !== projectId) continue;
+      if (change.branch ? git.branch === change.branch : git.prNumber === change.prNumber) return key.split(':')[1] ?? null;
+    }
+    return null;
   }
 
   async listTaskLogs(ownerId: string, taskId: string, limit = 100): Promise<TaskLogRecord[]> {
@@ -511,157 +642,60 @@ export class FakeCoordinationStore implements CoordinationStore {
   }
 }
 
-export class FakeWorkspaceObjectStore implements WorkspaceObjectStore {
-  healthy = true;
-  private buckets = new Map<string, Map<string, { buffer: Buffer; updatedAt: string }>>();
-
-  private bucketKey(ownerId: string, taskId: string): string {
-    return `${ownerId}::${assertValidTaskId(taskId)}`;
-  }
-
-  async ping(): Promise<boolean> {
-    return this.healthy;
-  }
-
-  async listFiles(ownerId: string, taskId: string): Promise<StoredFileListing> {
-    const map = this.buckets.get(this.bucketKey(ownerId, taskId));
-    const files: StoredFileEntry[] = [];
-    let totalBytes = 0;
-    for (const [rel, meta] of map?.entries() ?? []) {
-      totalBytes += meta.buffer.byteLength;
-      files.push({ path: rel, size: meta.buffer.byteLength, updatedAt: meta.updatedAt });
-    }
-    files.sort((a, b) => a.path.localeCompare(b.path));
-    return {
-      files,
-      totalBytes,
-      maxBytes: WORKSPACE_LIMITS.maxTotalBytes,
-      fileCount: files.length,
-      maxFiles: WORKSPACE_LIMITS.maxFiles,
-    };
-  }
-
-  async readFileBuffer(ownerId: string, taskId: string, relPath: string): Promise<StoredFileBuffer> {
-    const cleanRel = normalizeWorkspaceRelPath(relPath);
-    const map = this.buckets.get(this.bucketKey(ownerId, taskId));
-    const entry = map?.get(cleanRel);
-    if (!entry) throw new Error(`File not found: ${cleanRel}`);
-    return {
-      path: cleanRel,
-      filename: path.posix.basename(cleanRel),
-      buffer: Buffer.from(entry.buffer),
-    };
-  }
-
-  async readFilePreview(ownerId: string, taskId: string, relPath: string): Promise<StoredFilePreview> {
-    const { path: cleanRel, buffer } = await this.readFileBuffer(ownerId, taskId, relPath);
-    const truncated = buffer.byteLength > WORKSPACE_LIMITS.maxPreviewBytes;
-    const slice = truncated ? buffer.subarray(0, WORKSPACE_LIMITS.maxPreviewBytes) : buffer;
-    const binary = isProbablyBinary(slice);
-    return {
-      path: cleanRel,
-      size: buffer.byteLength,
-      content: binary ? '' : slice.toString('utf8'),
-      truncated,
-      isBinary: binary,
-    };
-  }
-
-  async writeFile(
-    ownerId: string,
-    taskId: string,
-    relPath: string,
-    content: Buffer | string,
-  ): Promise<{ path: string; bytesWritten: number; created: boolean }> {
-    const cleanRel = normalizeWorkspaceRelPath(relPath);
-    const bytes = typeof content === 'string' ? Buffer.from(content, 'utf8') : Buffer.from(content);
-    if (bytes.byteLength > WORKSPACE_LIMITS.maxFileWriteBytes) {
-      throw new Error(`File exceeds ${WORKSPACE_LIMITS.maxFileWriteBytes} byte limit.`);
-    }
-    const key = this.bucketKey(ownerId, taskId);
-    let map = this.buckets.get(key);
-    if (!map) {
-      map = new Map();
-      this.buckets.set(key, map);
-    }
-    const existed = map.has(cleanRel);
-    map.set(cleanRel, { buffer: bytes, updatedAt: new Date().toISOString() });
-    return { path: cleanRel, bytesWritten: bytes.byteLength, created: !existed };
-  }
-
-  async deleteFile(
-    ownerId: string,
-    taskId: string,
-    relPath: string,
-  ): Promise<{ deleted: boolean; path: string }> {
-    const cleanRel = normalizeWorkspaceRelPath(relPath);
-    const map = this.buckets.get(this.bucketKey(ownerId, taskId));
-    const deleted = map?.delete(cleanRel) ?? false;
-    return { deleted, path: cleanRel };
-  }
-
-  async deleteTaskWorkspace(ownerId: string, taskId: string): Promise<void> {
-    this.buckets.delete(this.bucketKey(ownerId, taskId));
-  }
+export interface RecordedSignal {
+  ownerId: string;
+  taskId: string;
+  signal: keyof TaskSignals;
+  payload: unknown;
+  started: boolean;
 }
 
+/** Records what the API asks of the workflows; a hook can play the workflow's part. */
 export class FakeTemporalOrchestrator implements TemporalOrchestrator {
   healthy = true;
-  runningWorkflows = new Set<string>();
-  startedInputs: AgentTaskWorkflowInput[] = [];
-  approvalSignals: Array<{ workflowId: string; payload: ApprovalSignalPayload }> = [];
-  steerSignals: Array<{ workflowId: string; guidance: string }> = [];
-  cancelledWorkflows: string[] = [];
-  onStartHook?: (input: AgentTaskWorkflowInput) => Promise<void> | void;
+  /** Task workflows that count as running, by `ownerId:taskId`. */
+  running = new Set<string>();
+  signals: RecordedSignal[] = [];
+  chiefInputs: Array<{ ownerId: string; input: ChiefInput }> = [];
+  chiefStops: Array<{ ownerId: string; turnId: string }> = [];
+  onSignal?: (signal: RecordedSignal) => Promise<void> | void;
+  onChiefInput?: (ownerId: string, input: ChiefInput) => Promise<void> | void;
 
   async ping(): Promise<boolean> {
     return this.healthy;
   }
   async close(): Promise<void> {}
 
-  async startTaskRun(
-    input: AgentTaskWorkflowInput,
-  ): Promise<{ workflowId: string; runId: string }> {
-    const workflowId = buildTaskWorkflowId(input.ownerId, input.taskId);
-    if (this.runningWorkflows.has(workflowId)) {
-      throw new WorkflowAlreadyRunningError();
-    }
-    this.runningWorkflows.add(workflowId);
-    this.startedInputs.push(input);
-    if (this.onStartHook) {
-      await this.onStartHook(input);
-    }
-    return { workflowId, runId: input.runId };
+  async signalTask<K extends keyof TaskSignals>(ownerId: string, taskId: string, signal: K, payload: TaskSignals[K]): Promise<void> {
+    this.running.add(`${ownerId}:${taskId}`);
+    const recorded = { ownerId, taskId, signal, payload, started: true };
+    this.signals.push(recorded);
+    await this.onSignal?.(recorded);
   }
 
-  async signalApproval(workflowId: string, payload: ApprovalSignalPayload): Promise<void> {
-    this.approvalSignals.push({ workflowId, payload });
+  async signalRunningTask<K extends keyof TaskSignals>(
+    ownerId: string,
+    taskId: string,
+    signal: K,
+    payload: TaskSignals[K],
+  ): Promise<boolean> {
+    if (!this.running.has(`${ownerId}:${taskId}`)) return false;
+    const recorded = { ownerId, taskId, signal, payload, started: false };
+    this.signals.push(recorded);
+    await this.onSignal?.(recorded);
+    return true;
   }
 
-  async signalSteer(workflowId: string, guidance: string): Promise<void> {
-    this.steerSignals.push({ workflowId, guidance });
+  async queryTaskState(): Promise<TaskWorkflowState | null> {
+    return null;
   }
 
-  async queryRunState(workflowId: string): Promise<AgentTaskWorkflowState | null> {
-    if (!this.runningWorkflows.has(workflowId)) return null;
-    const match = this.startedInputs.find(
-      (i) => buildTaskWorkflowId(i.ownerId, i.taskId) === workflowId,
-    );
-    return {
-      runId: match?.runId ?? 'run_fake',
-      ownerId: match?.ownerId ?? 'local-owner',
-      taskId: match?.taskId ?? 'task_fake',
-      actorId: match?.actorId ?? 'devon',
-      status: 'RUNNING',
-      stepCount: 1,
-      pendingApproval: null,
-      lastError: null,
-      workspaceFiles: [],
-    };
+  async sendChiefInput(ownerId: string, input: ChiefInput): Promise<void> {
+    this.chiefInputs.push({ ownerId, input });
+    await this.onChiefInput?.(ownerId, input);
   }
 
-  async cancelTaskRun(workflowId: string): Promise<void> {
-    this.runningWorkflows.delete(workflowId);
-    this.cancelledWorkflows.push(workflowId);
+  async stopChiefTurn(ownerId: string, turnId: string): Promise<void> {
+    this.chiefStops.push({ ownerId, turnId });
   }
 }

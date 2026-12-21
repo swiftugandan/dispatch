@@ -2,7 +2,6 @@ import http from 'http';
 import { createDrizzleDatabase } from '@dispatch/db';
 import {
   createCoordinationStore,
-  createWorkspaceObjectStore,
   initTelemetry,
   loadServerConfig,
   logger,
@@ -10,7 +9,10 @@ import {
 } from '@dispatch/platform';
 import {
   PostgresMcpVaultStore,
+  ProjectService,
+  TemporalClientOrchestrator,
   closeLocalLlmProxy,
+  createCodeHost,
   createSandboxExecutor,
 } from '@dispatch/runtime';
 import { startTemporalWorker } from './worker.js';
@@ -31,16 +33,18 @@ async function main() {
   });
   await db.migrate();
   const coord = createCoordinationStore(config);
-  const objectStore = createWorkspaceObjectStore(config);
   const vault = new PostgresMcpVaultStore(db, config.mcpCredentialKey);
-  if (!coord || !objectStore) {
-    throw new Error('Redis and S3 object storage are required for @dispatch/worker.');
+  if (!coord) {
+    throw new Error('Redis is required for @dispatch/worker.');
   }
 
-  const sandbox = createSandboxExecutor(config.sandboxRuntime, objectStore, {
+  const sandbox = createSandboxExecutor(config.sandboxRuntime, {
     imageDir: config.sandboxImageDir,
   });
-  const worker = await startTemporalWorker({ config, db, coord, vault, sandbox });
+  const codeHost = createCodeHost(config);
+  const projects = codeHost ? new ProjectService(db, codeHost, config) : null;
+  const temporal = new TemporalClientOrchestrator(config);
+  const worker = await startTemporalWorker({ config, db, coord, vault, sandbox, projects, temporal });
 
   let draining = false;
   const bootTimeMs = Date.now();
@@ -63,12 +67,11 @@ async function main() {
         res.end(JSON.stringify({ ok: false, status: 'draining' }));
         return;
       }
-      const [database, coordination, storage] = await Promise.all([
+      const [database, coordination] = await Promise.all([
         db.ping().catch(() => false),
         coord.ping().catch(() => false),
-        objectStore.ping().catch(() => false),
       ]);
-      const ok = database && coordination && storage;
+      const ok = database && coordination;
       res.writeHead(ok ? 200 : 503, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok, status: ok ? 'ready' : 'not_ready', role: 'worker' }));
       return;
@@ -99,6 +102,7 @@ async function main() {
     }
 
     await worker.shutdown().catch(() => {});
+    await temporal.close().catch(() => {});
     await new Promise<void>((resolve) => healthServer.close(() => resolve()));
     await closeLocalLlmProxy().catch(() => {});
     await telemetry.shutdown().catch(() => {});

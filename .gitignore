@@ -8,3 +8,5 @@ coverage/
 !.env.example
 *.tsbuildinfo
 .sandbox-image/
+# Extra CA certificates for networks that inspect TLS (EXTRA_CA_CERTS_FILE)
+.certs/

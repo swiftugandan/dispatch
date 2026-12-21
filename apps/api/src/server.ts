@@ -5,7 +5,6 @@ import express from 'express';
 import { createDrizzleDatabase } from '@dispatch/db';
 import {
   createCoordinationStore,
-  createWorkspaceObjectStore,
   initTelemetry,
   loadServerConfig,
   logger,
@@ -13,8 +12,10 @@ import {
 } from '@dispatch/platform';
 import {
   PostgresMcpVaultStore,
+  ProjectService,
   TemporalClientOrchestrator,
   closeLocalLlmProxy,
+  createCodeHost,
 } from '@dispatch/runtime';
 import { createApp } from './app.js';
 
@@ -33,7 +34,8 @@ async function main() {
     await db.migrate();
   }
   const coord = createCoordinationStore(config);
-  const objectStore = createWorkspaceObjectStore(config);
+  const codeHost = createCodeHost(config);
+  const projects = db && codeHost ? new ProjectService(db, codeHost, config) : null;
   const temporal = config.temporalAddress ? new TemporalClientOrchestrator(config) : null;
   const vault = db ? new PostgresMcpVaultStore(db, config.mcpCredentialKey) : null;
 
@@ -43,7 +45,7 @@ async function main() {
     coord,
     vault,
     temporal,
-    objectStore,
+    projects,
   });
 
   const webDistDir = path.resolve(process.cwd(), 'apps/web/dist');

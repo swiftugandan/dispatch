@@ -20,6 +20,8 @@ const STAGE_OPTIONS: SelectOption<ColumnId>[] = COLUMN_ORDER.map((id) => ({
 
 interface TaskOverviewTabProps {
   task: StoredTask;
+  /** A plan has no owner of its own: its steps do, and the plan panel shows Elena's approach. */
+  isPlan: boolean;
   isRunning: boolean;
   liveStreamText: string;
   activeWorkerId?: WorkerActorId;
@@ -40,6 +42,7 @@ interface TaskOverviewTabProps {
 
 export function TaskOverviewTab({
   task,
+  isPlan,
   isRunning,
   liveStreamText,
   activeWorkerId,
@@ -106,6 +109,8 @@ export function TaskOverviewTab({
                 </p>
               </div>
             </>
+          ) : isPlan ? (
+            <p className="text-[13px] text-[#64748B]">Elena coordinates this plan; each step has its own owner.</p>
           ) : (
             <p className="text-[13px] text-[#64748B]">
               Unassigned — route this card through Elena to start work.
@@ -124,7 +129,7 @@ export function TaskOverviewTab({
                 className="inline-flex items-center justify-center gap-1.5 min-h-[42px] sm:min-h-0 px-3.5 sm:px-3 py-1.5 text-[13px] sm:text-[12.5px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                Resume run
+                Restart
               </button>
             )}
           <button
@@ -266,7 +271,7 @@ export function TaskOverviewTab({
         )}
       </div>
 
-      {task.chiefNotes && (
+      {task.chiefNotes && !isPlan && (
         <div className="bg-[#F8FAFF] border border-[#DBEAFE] rounded-xl p-4">
           <div className="flex items-center gap-2 mb-1.5">
             <ActorAvatar actorId="elena" size="xs" />
@@ -308,7 +313,7 @@ export function TaskOverviewTab({
             </div>
           </div>
           <p className="text-[12.5px] text-[#2B303A] leading-relaxed whitespace-pre-wrap font-mono">
-            {liveStreamText || 'Starting libfx engine turn…'}
+            {liveStreamText || 'Starting…'}
           </p>
         </div>
       )}
@@ -316,8 +321,8 @@ export function TaskOverviewTab({
       {!isRunning && task.column === 'in_progress' && (
         <div className="bg-[#FFFBEB] border border-[#FDE68A] rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
           <p className="text-[12.5px] text-[#92400E] leading-snug">
-            No active execution stream is connected for this card. Reset it to Assigned to
-            re-dispatch cleanly.
+            Nobody is working on this card right now. Its saved progress is kept: restart it, or
+            move it back to Assigned.
           </p>
           <button
             type="button"
@@ -342,14 +347,23 @@ export function TaskOverviewTab({
             </span>
           </div>
           <p className="mt-1 text-[12.5px] text-[#64748B] line-clamp-2">
-            {task.deliverable
-              .replace(/[#*_`>[\]]+/g, ' ')
-              .replace(/\s+/g, ' ')
-              .trim()
-              .slice(0, 200)}
+            {deliverablePreview(task.deliverable)}
           </p>
         </button>
       )}
     </div>
   );
+}
+
+/** The deliverable's opening as plain prose: headings dropped, list markers and emphasis removed. */
+function deliverablePreview(markdown: string): string {
+  return markdown
+    .split('\n')
+    .filter((line) => !/^\s*#/.test(line))
+    .map((line) => line.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, ''))
+    .join(' ')
+    .replace(/[*_`>[\]]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200);
 }

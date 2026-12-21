@@ -126,6 +126,8 @@ export const createTaskRequestSchema = z.object({
   chiefNotes: taskFieldShape.chiefNotes.optional().default(''),
   revisionCount: taskFieldShape.revisionCount.optional().default(0),
   order: taskFieldShape.order.optional().default(0),
+  /** The project the work lands in; the owner's default project when omitted. */
+  projectId: z.string().trim().min(1).max(64).optional(),
 });
 
 // Built from the default-free shape: a partial update must only touch the fields that were sent.
@@ -306,53 +308,69 @@ export const steerAgentRequestSchema = z.object({
   guidance: z.string().trim().min(1, 'taskId and guidance are required.').max(1200),
 });
 
-export const chiefChatRequestSchema = z
-  .object({
-    message: z.string().max(8000).optional().default(''),
-    kind: z.enum(['human', 'worker_report']).optional(),
-    reports: z.array(z.record(z.string(), z.unknown())).max(8).optional().default([]),
-    tasks: z.array(z.unknown()).optional().default([]),
-    checkpoint: z.string().nullable().optional(),
-    lastBoardHash: z.string().max(64).optional().default(''),
-    lastDateKey: z.string().max(32).optional().default(''),
-    settings: z.record(z.string(), z.unknown()).optional(),
-    agentOverrides: z.record(z.string(), z.unknown()).optional(),
-    mcpConnectors: z.array(z.unknown()).optional().default([]),
-  })
-  .superRefine((data, ctx) => {
-    const trimmed = data.message.trim();
-    const isWorkerReport = data.kind === 'worker_report';
-    if (!trimmed && (!isWorkerReport || data.reports.length === 0)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['message'],
-        message: 'Message cannot be empty.',
-      });
-    }
-  });
+export const chiefChatRequestSchema = z.object({
+  message: z.string().trim().min(1, 'Message cannot be empty.').max(8000),
+});
+
+export const chiefStopRequestSchema = z.object({
+  turnId: z.string().trim().regex(/^run_[a-zA-Z0-9_-]{4,64}$/, 'Invalid turn identifier.'),
+});
 
 export const agentRunRequestSchema = z.object({
-  task: z
-    .object({
-      id: z.string().trim().min(1, 'Valid task and actorId are required.').max(128),
-    })
-    .passthrough(),
+  taskId: z.string().trim().min(1, 'Valid taskId and actorId are required.').max(128),
   actorId: workerActorIdSchema,
-  boardTasks: z.array(z.unknown()).optional().default([]),
-  checkpoint: z.string().nullable().optional(),
   model: z.union([modelIdSchema, z.literal('default'), z.string().max(96)]).optional(),
-  agentOverrides: z.record(z.string(), z.unknown()).optional(),
-  mcpConnectors: z.array(z.unknown()).optional().default([]),
 });
 
-// --- Workspace Sandbox Request Schemas ---
-
-export const workspaceTaskParamsSchema = z.object({
-  taskId: taskIdParamSchema,
+export const personReviewRequestSchema = z.object({
+  verdict: z.enum(['approve', 'revise']),
+  notes: z.string().max(4000).optional().default(''),
 });
 
-export const workspaceFileQuerySchema = z.object({
-  path: z.string().trim().min(1, 'File path is required.').max(240),
+// --- Projects ---
+
+export const projectCreateRequestSchema = z.object({
+  name: z.string().trim().min(1, 'Project name is required.').max(80),
+  kind: z.enum(['general', 'code', 'writing', 'research']).default('general'),
+});
+
+export const projectUpdateRequestSchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  kind: z.enum(['general', 'code', 'writing', 'research']).optional(),
+  landMode: z.enum(['on_ready', 'on_approval']).optional(),
+  requiredChecks: z.array(z.string().trim().min(1).max(120)).max(20).optional(),
+  limits: z
+    .object({
+      maxChangedFiles: z.number().int().min(1).max(2000),
+      maxAddedBytes: z.number().int().min(1024).max(200 * 1024 * 1024),
+      maxFileBytes: z.number().int().min(1024).max(50 * 1024 * 1024),
+      maxCheckoutBytes: z.number().int().min(1024 * 1024).max(10 * 1024 * 1024 * 1024),
+      maxCheckoutFiles: z.number().int().min(100).max(1_000_000),
+    })
+    .partial()
+    .optional(),
+});
+
+/** A commit to read a project at, such as a task's latest checkpoint. */
+const commitRefSchema = z
+  .string()
+  .trim()
+  .regex(/^[0-9a-f]{7,64}$/, 'Use a commit id.');
+
+export const repoRefQuerySchema = z.object({ ref: commitRefSchema.optional() });
+
+/** A path inside a repository: relative, with no `.` or `..` segments. */
+export const repoPathQuerySchema = z.object({
+  ref: commitRefSchema.optional(),
+  path: z
+    .string()
+    .trim()
+    .min(1, 'File path is required.')
+    .max(400)
+    .refine(
+      (p) => !p.startsWith('/') && !/[\\\0]/.test(p) && p.split('/').every((seg) => seg !== '' && seg !== '.' && seg !== '..'),
+      'Use a path relative to the project root, without "." or ".." segments.',
+    ),
 });
 
 export { VALIDATION_LIMITS, MCP_VALIDATION_LIMITS };

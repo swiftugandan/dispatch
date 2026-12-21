@@ -350,7 +350,7 @@ export function LandingPage({
                 </h2>
                 <p className="mt-4 text-[15.5px] leading-[1.65] tracking-[0.01em] text-[#D1D5DB] max-w-[48ch]">
                   Open your 100% local Dispatch workspace backed by PostgreSQL, Temporal, Redis,
-                  MinIO, and unkernel. Elena and her four specialists are ready for your first
+                  Forgejo, and unkernel. Elena and her four specialists are ready for your first
                   brief.
                 </p>
               </div>

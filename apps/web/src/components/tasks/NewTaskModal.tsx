@@ -1,21 +1,35 @@
 import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
-import { VALIDATION_LIMITS, type PriorityLevel } from '@dispatch/contracts';
+import { describeProject } from '../../lib/projectLabels';
+import { VALIDATION_LIMITS, type PriorityLevel, type ProjectDTO } from '@dispatch/contracts';
+import { Select } from '../Select';
 
 export interface NewTaskModalProps {
   open: boolean;
   defaultPriority?: PriorityLevel;
+  projects: ProjectDTO[];
+  /** Preselected project, such as the one the board is filtered to. */
+  defaultProjectId?: string | null;
   onClose: () => void;
-  onSubmit: (data: { title: string; description: string; priority: PriorityLevel }) => Promise<void>;
+  onSubmit: (data: {
+    title: string;
+    description: string;
+    priority: PriorityLevel;
+    projectId?: string;
+  }) => Promise<void>;
 }
 
 export function NewTaskModal({
   open,
   defaultPriority = 'medium',
+  projects,
+  defaultProjectId,
   onClose,
   onSubmit,
 }: NewTaskModalProps) {
+  const fallbackProjectId = defaultProjectId ?? projects.find((p) => p.isDefault)?.id ?? projects[0]?.id ?? '';
+  const [projectId, setProjectId] = useState(fallbackProjectId);
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [priority, setPriority] = useState<PriorityLevel>(defaultPriority);
@@ -28,9 +42,10 @@ export function NewTaskModal({
       setTitle('');
       setDescription('');
       setPriority(defaultPriority);
+      setProjectId(fallbackProjectId);
       setError(null);
     }
-  }, [open, defaultPriority]);
+  }, [open, defaultPriority, fallbackProjectId]);
 
   useEffect(() => {
     if (!open) return;
@@ -53,7 +68,12 @@ export function NewTaskModal({
     setSaving(true);
     setError(null);
     try {
-      await onSubmit({ title: trimmed, description: description.trim(), priority });
+      await onSubmit({
+        title: trimmed,
+        description: description.trim(),
+        priority,
+        ...(projectId ? { projectId } : {}),
+      });
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save task.');
@@ -152,6 +172,20 @@ export function NewTaskModal({
               ))}
             </div>
           </div>
+
+          {projects.length > 1 && (
+            <div>
+              <label htmlFor="new-task-project" className="block text-[12.5px] font-medium text-[#334155] mb-1.5">
+                Project
+              </label>
+              <Select<string>
+                id="new-task-project"
+                value={projectId}
+                options={projects.map((p) => ({ value: p.id, label: p.name, description: describeProject(p) }))}
+                onChange={setProjectId}
+              />
+            </div>
+          )}
 
           {error && <p className="text-[12.5px] text-[#B91C1C]">{error}</p>}
 

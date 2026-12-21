@@ -10,17 +10,20 @@ import {
   type McpStepUpEvent,
   type PriorityLevel,
   type WorkerActorId,
-  type WorkspaceFileEntry,
-  type WorkspaceListResponse,
 } from '@dispatch/contracts';
 import { countWords } from '@dispatch/contracts';
 import { loadTaskLogs, type StoredTask, type StoredTaskLog } from '../../lib/store';
+import { useWorkspaceData } from '../../contexts/WorkspaceDataContext';
+import { describeCardStatus, pendingDependency, planSteps } from '../../lib/landState';
+import { LandStateChip } from './LandStateChip';
 import { TaskActivityTab } from './TaskActivityTab';
+import { TaskChangePanel } from './TaskChangePanel';
+import { TaskChangesTab } from './TaskChangesTab';
 import { TaskDeliverableTab } from './TaskDeliverableTab';
-import { TaskFilesTab } from './TaskFilesTab';
 import { TaskOverviewTab } from './TaskOverviewTab';
+import { PlanPanel } from './PlanPanel';
 
-type InspectorTab = 'overview' | 'deliverable' | 'files' | 'activity';
+type InspectorTab = 'overview' | 'changes' | 'deliverable' | 'activity';
 
 export interface TaskInspectorDrawerProps {
   task: StoredTask | null;
@@ -33,6 +36,9 @@ export interface TaskInspectorDrawerProps {
   hasNext: boolean;
   onSelectPrev: () => void;
   onSelectNext: () => void;
+  /** Opens another card in the drawer, such as a plan's step or a step's plan. */
+  onOpenTask: (taskId: string) => void;
+  runningTaskIds: Record<string, WorkerActorId>;
   onClose: () => void;
   onAskElena: (prompt: string) => void;
   onMoveTask: (taskId: string, targetColumn: ColumnId) => Promise<void>;
@@ -65,6 +71,8 @@ export function TaskInspectorDrawer({
   hasNext,
   onSelectPrev,
   onSelectNext,
+  onOpenTask,
+  runningTaskIds,
   onClose,
   onAskElena,
   onMoveTask,
@@ -78,89 +86,23 @@ export function TaskInspectorDrawer({
   onUpdateDetails,
   onDelete,
 }: TaskInspectorDrawerProps) {
-  const [activeTab, setActiveTab] = useState<InspectorTab>('overview');
+  const [selectedTab, setActiveTab] = useState<InspectorTab>('overview');
   const trapRef = useFocusTrap(Boolean(task));
   const [logs, setLogs] = useState<StoredTaskLog[]>([]);
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
-  const [wsFiles, setWsFiles] = useState<WorkspaceFileEntry[]>([]);
-  const [wsTotalBytes, setWsTotalBytes] = useState(0);
-  const [wsMaxBytes, setWsMaxBytes] = useState(5 * 1024 * 1024);
-  const [loadingFiles, setLoadingFiles] = useState(false);
-  const [filesError, setFilesError] = useState<string | null>(null);
-  const [filesRefreshTick, setFilesRefreshTick] = useState(0);
+  const [changeCount, setChangeCount] = useState<number | null>(null);
+  const { projects, refreshBoard, tasks } = useWorkspaceData();
 
   const activeTaskId = task?.id;
 
   useEffect(() => {
     setConfirmDelete(false);
-    setWsFiles([]);
-    setWsTotalBytes(0);
-    setFilesError(null);
+    setChangeCount(null);
     setDeleting(false);
   }, [activeTaskId]);
-
-  // While a run is active, keep the file list current even when this tab did not start the run.
-  // Polled refreshes are silent (no spinner or error reset) and skipped while a request is
-  // pending or the browser tab is hidden.
-  const silentFilesRefreshRef = useRef<string | null>(null);
-  const filesRequestPendingRef = useRef(false);
-  useEffect(() => {
-    if (!isRunning || activeTab !== 'files') return;
-    const timer = window.setInterval(() => {
-      if (document.hidden || filesRequestPendingRef.current) return;
-      silentFilesRefreshRef.current = activeTaskId ?? null;
-      setFilesRefreshTick((n) => n + 1);
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [isRunning, activeTab, activeTaskId]);
-
-  const filesLogKey = activeTab === 'files' ? logRefreshKey : 0;
-  useEffect(() => {
-    if (!activeTaskId) {
-      setWsFiles([]);
-      setWsTotalBytes(0);
-      return;
-    }
-    if (activeTab !== 'files') return;
-    let cancelled = false;
-    const silent = activeTaskId !== null && silentFilesRefreshRef.current === activeTaskId;
-    silentFilesRefreshRef.current = null;
-    filesRequestPendingRef.current = true;
-    if (!silent) {
-      setLoadingFiles(true);
-      setFilesError(null);
-    }
-    (async () => {
-      try {
-        const resp = await fetch(`/api/workspace/${encodeURIComponent(activeTaskId)}/files`, {
-          credentials: 'same-origin',
-        });
-        if (!resp.ok) {
-          const data = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(data.error || `Failed to load files (${resp.status})`);
-        }
-        const data = (await resp.json()) as WorkspaceListResponse;
-        if (!cancelled) {
-          setWsFiles(data.files);
-          setWsTotalBytes(data.totalBytes);
-          setWsMaxBytes(data.maxBytes);
-        }
-      } catch (err) {
-        if (!cancelled && !silent) {
-          setFilesError(err instanceof Error ? err.message : 'Could not load workspace files.');
-        }
-      } finally {
-        filesRequestPendingRef.current = false;
-        if (!cancelled && !silent) setLoadingFiles(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [activeTaskId, activeTab, filesLogKey, filesRefreshTick]);
 
   useEffect(() => {
     if (!task) return;
@@ -228,9 +170,11 @@ export function TaskInspectorDrawer({
 
   if (!task) return null;
 
+  // Once Elena has reviewed the change, asking her to review it again makes no sense.
+  const awaitingElena = task.column === 'in_review' && ['open', 'ready'].includes(task.landState ?? 'open');
   const suggestedChiefPrompt = isRunning
     ? `Please steer ${task.code} (${task.title}): `
-    : task.column === 'in_review'
+    : awaitingElena
       ? `Please review ${task.code} (${task.title}) and either approve it or send back revisions.`
       : task.column === 'backlog'
         ? `Please assign ${task.code} (${task.title}) to the right specialist and start it.`
@@ -238,13 +182,19 @@ export function TaskInspectorDrawer({
 
   const actionLabel = isRunning
     ? 'Steer via Elena'
-    : task.column === 'in_review'
+    : awaitingElena
       ? 'Ask Elena to review'
       : task.column === 'backlog'
         ? 'Ask Elena to assign'
         : 'Ask Elena';
 
   const wordCount = task.deliverable ? countWords(task.deliverable) : 0;
+  const dependency = pendingDependency(task, tasks);
+  const isPlan = planSteps(task, tasks).length > 0;
+  // A plan's changes and deliverables belong to its steps, which its Overview lists.
+  const activeTab: InspectorTab = isPlan && (selectedTab === 'changes' || selectedTab === 'deliverable') ? 'overview' : selectedTab;
+  const landStatus = describeCardStatus(task, tasks, isRunning);
+  const project = projects.find((p) => p.id === task.projectId) ?? projects.find((p) => p.isDefault) ?? null;
 
   return (
     <div
@@ -280,6 +230,7 @@ export function TaskInspectorDrawer({
                     <span>Rev {task.revisionCount}</span>
                   </>
                 )}
+                {landStatus && <LandStateChip status={landStatus} className="ml-1" />}
               </div>
               <h2 className="mt-1 text-[16.5px] sm:text-[17px] font-semibold text-[#111318] leading-snug">
                 {task.title}
@@ -327,16 +278,18 @@ export function TaskInspectorDrawer({
               [
                 { id: 'overview', label: 'Overview' },
                 {
+                  id: 'changes',
+                  label: (changeCount ?? task.touchedPaths?.length) ? `Changes · ${changeCount ?? task.touchedPaths?.length}` : 'Changes',
+                },
+                {
                   id: 'deliverable',
                   label: task.deliverable ? `Deliverable · ${wordCount}w` : 'Deliverable',
                 },
-                {
-                  id: 'files',
-                  label: wsFiles.length > 0 ? `Files · ${wsFiles.length}` : 'Files',
-                },
                 { id: 'activity', label: `Activity · ${logs.length}` },
               ] as Array<{ id: InspectorTab; label: string }>
-            ).map((tab) => {
+            )
+              .filter((tab) => !isPlan || tab.id === 'overview' || tab.id === 'activity')
+              .map((tab) => {
               const active = activeTab === tab.id;
               return (
                 <button
@@ -384,10 +337,29 @@ export function TaskInspectorDrawer({
             </div>
           )}
 
+          {activeTab === 'overview' && (task.parentTaskId || isPlan) && (
+            <div className="mb-6">
+              <PlanPanel task={task} tasks={tasks} activeWorkerTaskIds={runningTaskIds} onOpenTask={onOpenTask} />
+            </div>
+          )}
+
+          {activeTab === 'overview' && !isPlan && (
+            <div className="mb-6">
+              <TaskChangePanel
+                task={task}
+                project={project}
+                dependency={dependency}
+                isRunning={isRunning}
+                onChanged={() => void refreshBoard()}
+              />
+            </div>
+          )}
+
           {activeTab === 'overview' && (
             <TaskOverviewTab
               key={task.id}
               task={task}
+              isPlan={isPlan}
               isRunning={isRunning}
               liveStreamText={liveStreamText}
               activeWorkerId={activeWorkerId}
@@ -415,18 +387,25 @@ export function TaskInspectorDrawer({
             />
           )}
 
-          {activeTab === 'files' && (
-            <TaskFilesTab
+          {activeTab === 'changes' && (
+            <div className="mb-4 empty:hidden">
+              <TaskChangePanel
+                task={task}
+                project={project}
+                dependency={dependency}
+                isRunning={isRunning}
+                onChanged={() => void refreshBoard()}
+                decisionsOnly
+              />
+            </div>
+          )}
+
+          {activeTab === 'changes' && (
+            <TaskChangesTab
               task={task}
-              wsFiles={wsFiles}
-              wsTotalBytes={wsTotalBytes}
-              wsMaxBytes={wsMaxBytes}
-              loadingFiles={loadingFiles}
-              filesError={filesError}
-              onRefresh={() => setFilesRefreshTick((n) => n + 1)}
-              onFilesError={setFilesError}
-              onAskElena={onAskElena}
-              onCloseDrawer={onClose}
+              isRunning={isRunning}
+              refreshKey={logRefreshKey}
+              onCountChange={setChangeCount}
             />
           )}
 

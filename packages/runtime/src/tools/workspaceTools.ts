@@ -1,5 +1,5 @@
 import type { FxTool } from 'libfx/node';
-import type { SandboxLanguage } from '@dispatch/contracts';
+import { WORKSPACE_LIMITS, type SandboxLanguage } from '@dispatch/contracts';
 import type { SandboxSession } from '../sandboxExecutor.js';
 import { clampString } from '../sse.js';
 
@@ -12,7 +12,7 @@ export function buildWorkspaceTools(
     {
       name: 'list_files',
       description:
-        'List all files inside this task’s isolated compute workspace (with byte sizes and quota usage).',
+        'List the files in the project checkout you are working in, with byte sizes.',
       idempotent: true,
       inputSchema: {
         type: 'object',
@@ -29,7 +29,7 @@ export function buildWorkspaceTools(
     {
       name: 'read_file',
       description:
-        'Read a text file from this task’s isolated compute workspace (relative path only).',
+        'Read a text file from the project checkout (relative path only).',
       idempotent: true,
       inputSchema: {
         type: 'object',
@@ -54,7 +54,7 @@ export function buildWorkspaceTools(
     {
       name: 'write_file',
       description:
-        'Create or overwrite a file in this task’s isolated compute workspace (max 256 KB per file, 5 MB total). Artifacts sync to object storage and appear in the card’s Files tab.',
+        'Create or overwrite a file in the project checkout. Your changes are saved to the task branch automatically and appear in the card’s Changes tab. The project limits how many files and bytes one task may change.',
       idempotent: true,
       inputSchema: {
         type: 'object',
@@ -81,7 +81,7 @@ export function buildWorkspaceTools(
     },
     {
       name: 'delete_file',
-      description: 'Delete a file or subdirectory inside this task’s isolated compute workspace.',
+      description: 'Delete a file or folder in the project checkout. The deletion becomes part of this task’s change.',
       idempotent: true,
       inputSchema: {
         type: 'object',
@@ -103,7 +103,7 @@ export function buildWorkspaceTools(
     {
       name: 'run_code',
       description:
-        'Write and execute JavaScript, TypeScript, or Python code inside this task’s isolated sandbox VM/runtime. Secrets are scrubbed and runs are capped at 20s.',
+        `Run a scratch JavaScript, TypeScript, or Python script inside this task’s isolated sandbox, from the project folder so it can import project code. The script file is removed afterwards and never becomes part of the project; use write_file for files that belong to it. Secrets are scrubbed and runs are capped at ${WORKSPACE_LIMITS.maxTimeoutMs / 1000}s.`,
       idempotent: false,
       inputSchema: {
         type: 'object',
@@ -113,7 +113,7 @@ export function buildWorkspaceTools(
           filename: { type: 'string', description: 'Optional relative filename, e.g. analyze.ts' },
           timeoutMs: {
             type: 'number',
-            description: 'Optional timeout in milliseconds (500–20000).',
+            description: `Optional timeout in milliseconds (500–${WORKSPACE_LIMITS.maxTimeoutMs}); default ${WORKSPACE_LIMITS.defaultTimeoutMs}. Give a test suite a longer one.`,
           },
         },
         required: ['language', 'code'],
@@ -142,7 +142,10 @@ export function buildWorkspaceTools(
     },
     {
       name: 'run_command',
-      description: 'Execute an allowlisted command inside this task’s isolated workspace sandbox.',
+      description:
+        session.runtime === 'unkernel'
+          ? 'Run a command in the sandbox VM (Alpine Linux, no network), with the project checkout as its working directory. Installed: node 24 (runs .ts files directly), npm, tsc (TypeScript 5, with Node types for every project), python3, jq and the usual shell tools. npm cannot download packages, so use what is installed.'
+          : 'Run an allowlisted command in the sandbox, with the project checkout as its working directory.',
       idempotent: false,
       inputSchema: {
         type: 'object',
@@ -158,7 +161,7 @@ export function buildWorkspaceTools(
           },
           timeoutMs: {
             type: 'number',
-            description: 'Optional timeout in milliseconds (500–20000).',
+            description: `Optional timeout in milliseconds (500–${WORKSPACE_LIMITS.maxTimeoutMs}); default ${WORKSPACE_LIMITS.defaultTimeoutMs}. Give a test suite a longer one.`,
           },
         },
         required: ['command'],

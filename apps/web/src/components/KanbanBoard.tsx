@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { ArrowRight, Plus, RotateCcw, Square } from 'lucide-react';
 import { ActorAvatar } from './ActorAvatar';
+import { LandStateChip } from './tasks/LandStateChip';
 import {
   ACTOR_ROSTER,
   COLUMN_LABELS,
@@ -11,10 +12,16 @@ import {
   type WorkerActorId,
 } from '@dispatch/contracts';
 import { countWords } from '@dispatch/contracts';
+import { describeCardStatus, planSteps } from '../lib/landState';
 import type { StoredTask } from '../lib/store';
 
 interface KanbanBoardProps {
   tasks: StoredTask[];
+  /** Every task, unfiltered: plans count all their steps whatever the filters show. */
+  allTasks: StoredTask[];
+  /** Project names by id, to label cards when several projects share the board; null to hide. */
+  projectNames: Record<string, string> | null;
+  defaultProjectId: string | null;
   totalTaskCount: number;
   activeWorkerTaskIds: Record<string, WorkerActorId>;
   pendingApprovalTaskIds?: Set<string>;
@@ -32,6 +39,8 @@ interface KanbanBoardProps {
   onAskChiefToSteer: (task: StoredTask) => void;
   onStopWorker?: (taskId: string) => void;
   onResumeWorker?: (task: StoredTask) => void;
+  /** Deletes every card in Done. */
+  onClearDone?: () => Promise<void>;
 }
 
 const PRIORITY_TEXT_CLASS: Record<PriorityLevel, string> = {
@@ -73,8 +82,13 @@ export function KanbanBoard({
   onAskChiefToSteer,
   onStopWorker,
   onResumeWorker,
+  onClearDone,
+  allTasks,
+  projectNames,
+  defaultProjectId,
 }: KanbanBoardProps) {
   const [draggingTaskId, setDraggingTaskId] = useState<string | null>(null);
+  const [clearDone, setClearDone] = useState<'idle' | 'confirm' | 'busy'>('idle');
   const [dragOverColumn, setDragOverColumn] = useState<ColumnId | null>(null);
   const [activeMobileLane, setActiveMobileLane] = useState<ColumnId>('backlog');
   const [didPickInitialLane, setDidPickInitialLane] = useState(false);
@@ -275,12 +289,16 @@ export function KanbanBoard({
         })}
       </div>
 
-      <div className="flex-1 overflow-auto p-4 sm:p-5 kanban-scroll md:snap-x md:snap-mandatory">
+      <div className="flex-1 overflow-auto p-4 sm:p-5 scroll-px-4 sm:scroll-px-5 kanban-scroll md:snap-x md:snap-mandatory">
         <div className="flex flex-col md:flex-row gap-4 items-stretch md:items-start min-h-full">
           {COLUMN_ORDER.map((columnId) => {
             const laneTasks = tasks
               .filter((t) => t.column === columnId)
-              .sort((a, b) => a.order - b.order);
+              // Cards that need a person come first in their lane.
+              .sort(
+                (a, b) =>
+                  Number(b.landState === 'needs_person') - Number(a.landState === 'needs_person') || a.order - b.order,
+              );
             const isDropTarget = dragOverColumn === columnId && draggingTaskId !== null;
             const highCount = laneTasks.filter((t) => t.priority === 'high').length;
             const isMobileVisible = activeMobileLane === columnId;
@@ -304,7 +322,7 @@ export function KanbanBoard({
                 onDrop={(e) => handleDrop(e, columnId)}
                 className={`${
                   isMobileVisible ? 'flex' : 'hidden md:flex'
-                } w-full md:w-[276px] lg:w-[250px] xl:flex-1 xl:min-w-[205px] shrink-0 xl:shrink flex-col md:snap-start rounded-xl transition-colors ${
+                } w-full md:w-[276px] lg:w-[250px] xl:flex-1 xl:min-w-[180px] shrink-0 xl:shrink flex-col md:snap-start rounded-xl transition-colors ${
                   isDropTarget ? 'bg-[#F0F6FF] ring-1 ring-dashed ring-[#93C5FD] p-1.5 -m-1.5' : ''
                 }`}
               >
@@ -328,10 +346,45 @@ export function KanbanBoard({
                       onClick={onOpenNewTask}
                       aria-label="Add task to backlog"
                       title="Add task to backlog (N)"
-                      className="p-2 md:p-1 -mr-1 md:mr-0 text-[#64748B] hover:text-[#1D4ED8] hover:bg-[#EFF6FF] rounded transition-colors cursor-pointer"
+                      className="p-2 md:p-1 -my-2 md:-my-1 -mr-1 md:mr-0 text-[#64748B] hover:text-[#1D4ED8] hover:bg-[#EFF6FF] rounded transition-colors cursor-pointer"
                     >
                       <Plus className="w-4 h-4" />
                     </button>
+                  )}
+                  {/* Clearing deletes every done card, so it is offered only while all of them show. */}
+                  {columnId === 'done' && onClearDone && laneTasks.length > 0 && !hasActiveFilters && (
+                    clearDone === 'idle' ? (
+                      <button
+                        type="button"
+                        onClick={() => setClearDone('confirm')}
+                        title="Remove every card in Done from the board"
+                        className="px-2 py-1 -my-1 -mr-1 text-[12px] font-medium text-[#64748B] hover:text-[#111318] hover:bg-[#EAEDF1] rounded transition-colors cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    ) : (
+                      <span className="flex items-center gap-1 -my-1 -mr-1 text-[12px]">
+                        <button
+                          type="button"
+                          disabled={clearDone === 'busy'}
+                          onClick={() => {
+                            setClearDone('busy');
+                            void onClearDone().finally(() => setClearDone('idle'));
+                          }}
+                          className="px-2 py-1 font-medium text-white bg-[#B91C1C] hover:bg-[#991B1B] rounded disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                        >
+                          {clearDone === 'busy' ? 'Clearing…' : `Clear ${laneTasks.length}`}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={clearDone === 'busy'}
+                          onClick={() => setClearDone('idle')}
+                          className="px-1.5 py-1 text-[#64748B] hover:text-[#111318] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </span>
+                    )
                   )}
                 </div>
 
@@ -350,6 +403,13 @@ export function KanbanBoard({
                       const isInterrupted =
                         columnId === 'in_progress' && !isRunning && task.assigneeId !== 'none';
                       const needsApproval = Boolean(pendingApprovalTaskIds?.has(task.id));
+                      const landStatus = describeCardStatus(task, allTasks, isRunning);
+                      const plan = task.parentTaskId ? allTasks.find((t) => t.id === task.parentTaskId) : undefined;
+                      // A step shares its plan's project, which the plan card already shows.
+                      const projectName = plan ? null : (projectNames?.[task.projectId ?? defaultProjectId ?? ''] ?? null);
+                      const stepOwners = [
+                        ...new Set(planSteps(task, allTasks).flatMap((s) => (s.assigneeId === 'none' ? [] : [s.assigneeId]))),
+                      ];
 
                       return (
                         <motion.div
@@ -397,7 +457,7 @@ export function KanbanBoard({
                               {/* Quiet unboxed metadata line */}
                               <div className="flex items-center justify-between gap-2 text-[11.5px] text-[#64748B] tabular-nums">
                                 <div className="flex items-center gap-1.5 min-w-0">
-                                  <span className="font-mono font-medium text-[#475569]">
+                                  <span className="font-mono font-medium text-[#475569] whitespace-nowrap">
                                     {task.code}
                                   </span>
                                   <span aria-hidden="true">·</span>
@@ -408,6 +468,12 @@ export function KanbanBoard({
                                     <>
                                       <span aria-hidden="true">·</span>
                                       <span>Rev {task.revisionCount}</span>
+                                    </>
+                                  )}
+                                  {projectName && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="truncate" title={`Project: ${projectName}`}>{projectName}</span>
                                     </>
                                   )}
                                 </div>
@@ -423,10 +489,16 @@ export function KanbanBoard({
                                 </p>
                               )}
 
+                              {landStatus && (
+                                <div className="mt-2.5 flex">
+                                  <LandStateChip status={landStatus} className="max-w-full" />
+                                </div>
+                              )}
+
                               {/* Live execution status */}
-                              {(needsApproval || isRunning || (liveCaption && columnId !== 'backlog')) && (
+                              {(needsApproval || isRunning || (liveCaption && columnId !== 'backlog' && !landStatus)) && (
                                 <p
-                                  className={`mt-2.5 text-[11.5px] leading-snug line-clamp-2 ${
+                                  className={`${landStatus ? 'mt-1.5' : 'mt-2.5'} text-[11.5px] leading-snug line-clamp-2 ${
                                     needsApproval
                                       ? 'font-medium text-[#D97706]'
                                       : isRunning
@@ -453,17 +525,42 @@ export function KanbanBoard({
                                       {assigneeMeta.name}
                                     </span>
                                   </div>
+                                ) : stepOwners.length > 0 ? (
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <div className="flex items-center -space-x-1.5">
+                                      {stepOwners.map((actorId) => (
+                                        <ActorAvatar
+                                          key={actorId}
+                                          actorId={actorId}
+                                          size="xs"
+                                          active={Object.entries(activeWorkerTaskIds).some(
+                                            ([id, worker]) => worker === actorId && allTasks.find((t) => t.id === id)?.parentTaskId === task.id,
+                                          )}
+                                          className="rounded-full ring-2 ring-white"
+                                        />
+                                      ))}
+                                    </div>
+                                    {/* More than two names do not fit; each avatar names its owner on hover. */}
+                                    {stepOwners.length <= 2 && (
+                                      <span className="text-[12px] font-medium text-[#334155] truncate">
+                                        {stepOwners.map((id) => ACTOR_ROSTER[id].name).join(' and ')}
+                                      </span>
+                                    )}
+                                  </div>
                                 ) : (
                                   <span className="text-[11.5px] text-[#94A3B8]">Unassigned</span>
                                 )}
 
-                                {task.deliverable && (
-                                  <span className="text-[11px] text-[#15803D] font-medium whitespace-nowrap tabular-nums">
-                                    {columnId === 'done'
-                                      ? 'Approved'
-                                      : wordCount > 0
-                                        ? `${wordCount}w draft`
-                                        : 'Draft ready'}
+                                {plan ? (
+                                  <span
+                                    className="text-[11px] text-[#64748B] whitespace-nowrap"
+                                    title={`Step of ${plan.code} ${plan.title}`}
+                                  >
+                                    Step of <span className="font-mono">{plan.code}</span>
+                                  </span>
+                                ) : task.deliverable && columnId !== 'done' && (
+                                  <span className="text-[11px] text-[#475569] font-medium whitespace-nowrap tabular-nums">
+                                    {wordCount > 0 ? `${wordCount}w summary` : 'Summary ready'}
                                   </span>
                                 )}
                               </div>
@@ -471,14 +568,14 @@ export function KanbanBoard({
 
                             {isInterrupted && onResumeWorker && (
                               <div className="px-3.5 pb-3 -mt-1 flex items-center justify-between gap-2">
-                                <span className="text-[11px] text-[#B45309]">Run disconnected</span>
+                                <span className="text-[11px] text-[#B45309]">Not running</span>
                                 <button
                                   type="button"
                                   onClick={() => onResumeWorker(task)}
                                   className="inline-flex items-center gap-1 px-2 py-1 text-[11.5px] font-medium text-[#1D4ED8] bg-[#EFF6FF] hover:bg-[#DBEAFE] rounded-md transition-colors cursor-pointer"
                                 >
                                   <RotateCcw className="w-3 h-3" />
-                                  Resume
+                                  Restart
                                 </button>
                               </div>
                             )}

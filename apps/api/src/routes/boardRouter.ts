@@ -127,6 +127,21 @@ export function createBoardRouter(deps: BoardRouterDeps): Router {
   );
 
   router.delete(
+    '/api/tasks',
+    deps.authMiddleware,
+    requireAllowedOrigin,
+    boardLimit,
+    asyncRoute(async (req, res) => {
+      if (req.query.column !== 'done') {
+        sendApiError(res, 400, 'INVALID_COLUMN', 'Only the Done column can be cleared.');
+        return;
+      }
+      const result = await deps.boardService.clearDone(req.user!.uid);
+      res.json({ ok: true, ...result });
+    }),
+  );
+
+  router.delete(
     '/api/tasks/:taskId',
     deps.authMiddleware,
     requireAllowedOrigin,
@@ -137,8 +152,8 @@ export function createBoardRouter(deps: BoardRouterDeps): Router {
         sendApiError(res, 400, 'INVALID_TASK_ID', 'Invalid task identifier.');
         return;
       }
-      await deps.boardService.deleteTask(req.user!.uid, taskIdParsed.data);
-      res.json({ ok: true });
+      const { pending } = await deps.boardService.deleteTask(req.user!.uid, taskIdParsed.data);
+      res.status(pending ? 202 : 200).json({ ok: true, pending });
     }),
   );
 

@@ -456,8 +456,8 @@ export class McpService {
         'Approval request expired or already resolved.',
       );
     }
-    if (pending.workflowId && temporal) {
-      await temporal.signalApproval(pending.workflowId, {
+    if (pending.taskId && pending.workflowId && temporal) {
+      await temporal.signalRunningTask(ownerId, pending.taskId, 'approvalSignal', {
         approvalId: input.approvalId,
         action: input.action,
         reason: input.reason,

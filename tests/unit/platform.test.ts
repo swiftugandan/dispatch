@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   AuthService,
   BoardService,
   ChiefChatService,
+  ProjectApiService,
   hashPassword,
   signSessionId,
   verifyPassword,
@@ -40,7 +42,7 @@ import { parseSseEventBlock, parseSseEventFrame } from '../../apps/web/src/lib/s
 import {
   FakeCoordinationStore,
   FakeDatabaseStore,
-  FakeWorkspaceObjectStore,
+  FakeTemporalOrchestrator,
   createTestConfig,
 } from '../helpers/fakes.ts';
 
@@ -112,8 +114,9 @@ describe('@dispatch/api localAuth & layered BoardService', () => {
   it('orchestrates task creation, board events, and typed NOT_FOUND errors via BoardService', async () => {
     const db = new FakeDatabaseStore();
     const coord = new FakeCoordinationStore();
-    const objectStore = new FakeWorkspaceObjectStore();
-    const svc = new BoardService({ config: createTestConfig(), db, coord, objectStore });
+    const config = createTestConfig();
+    const projectService = new ProjectApiService({ config, db, projects: null, temporal: null });
+    const svc = new BoardService({ config, db, coord, projectService, temporal: null });
 
     const created = await svc.createTask('owner-1', {
       title: 'Audit telemetry',
@@ -137,7 +140,7 @@ describe('@dispatch/api localAuth & layered BoardService', () => {
     );
   });
 
-  it('registers users atomically via AuthService.register and exports dedicated ChiefChatService', async () => {
+  it('registers users atomically via AuthService.register', async () => {
     const db = new FakeDatabaseStore();
     const cfg = createTestConfig({ authMode: 'local_password' });
     const authSvc = new AuthService({ config: cfg, db });
@@ -154,15 +157,24 @@ describe('@dispatch/api localAuth & layered BoardService', () => {
     assert.ok(sessionId);
     const storedSession = await db.getSession(sessionId);
     assert.equal(storedSession?.userId, reg.user.uid);
+  });
 
-    const chiefSvc = new ChiefChatService({
-      config: cfg,
-      db,
-      coord: null,
-      vault: null,
-      temporal: null,
-    });
-    assert.equal(typeof chiefSvc.streamTurn, 'function');
+  it('records the owner message and hands Elena the turn through her workflow', async () => {
+    const db = new FakeDatabaseStore();
+    const coord = new FakeCoordinationStore();
+    const temporal = new FakeTemporalOrchestrator();
+    const chief = new ChiefChatService({ db, coord, temporal });
+
+    const { turnId } = await chief.sendMessage('owner-1', 'Draft chapter one');
+    assert.equal(temporal.chiefInputs.length, 1);
+    assert.deepEqual(temporal.chiefInputs[0]!.input, { kind: 'human', turnId, message: 'Draft chapter one' });
+    const messages = await db.listMessages('owner-1');
+    assert.equal(messages.at(-1)?.content, 'Draft chapter one');
+
+    await assert.rejects(
+      () => new ChiefChatService({ db, coord, temporal: null }).sendMessage('owner-1', 'x'),
+      (err: unknown) => err instanceof AppError && err.status === 503,
+    );
   });
 });
 
@@ -268,13 +280,14 @@ describe('@dispatch/platform config, telemetry & isolated Prometheus /metrics se
 });
 
 describe('@dispatch/db Drizzle ORM schema & migrations', () => {
-  it('defines all 10 PostgreSQL tables, custom bytea column, and baseline SQL migration journal', () => {
+  it('defines every PostgreSQL table and creates each one in a journaled migration', () => {
     const tableNames = Object.values(schema).map((t) => getTableName(t)).sort();
     assert.deepEqual(tableNames, [
       'agent_overrides',
       'chief_messages',
       'libfx_checkpoints',
       'mcp_connectors',
+      'projects',
       'server_vault',
       'sessions',
       'task_logs',
@@ -285,40 +298,33 @@ describe('@dispatch/db Drizzle ORM schema & migrations', () => {
 
     assert.equal(typeof bytea, 'function');
 
-    const migrationSqlPath = path.resolve(process.cwd(), 'packages/db/migrations/0000_initial.sql');
-    const journalPath = path.resolve(process.cwd(), 'packages/db/migrations/meta/_journal.json');
-    assert.equal(fs.existsSync(migrationSqlPath), true);
-    assert.equal(fs.existsSync(journalPath), true);
-
-    const sqlText = fs.readFileSync(migrationSqlPath, 'utf8');
+    const migrationsDir = path.resolve(process.cwd(), 'packages/db/migrations');
+    const journal = JSON.parse(fs.readFileSync(path.join(migrationsDir, 'meta/_journal.json'), 'utf8')) as {
+      entries: Array<{ tag: string }>;
+    };
+    const sqlText = journal.entries
+      .map((e) => fs.readFileSync(path.join(migrationsDir, `${e.tag}.sql`), 'utf8'))
+      .join('\n');
     for (const table of tableNames) {
-      assert.ok(sqlText.includes(`"${table}"`) || sqlText.includes(table), `Missing table ${table} in 0000_initial.sql`);
+      assert.ok(new RegExp(`CREATE TABLE (IF NOT EXISTS )?"${table}"`).test(sqlText), `no migration creates ${table}`);
     }
   });
 });
 
-describe('@dispatch/runtime NodeSandboxExecutor + S3 hydrate/sync', () => {
-  it('hydrates from object store, executes code, enforces security guards, syncs back, and cleans up', async () => {
-    const objectStore = new FakeWorkspaceObjectStore();
-    await objectStore.writeFile('owner-1', 'task_sandbox_1', 'seed.txt', 'hydrated from s3');
+describe('@dispatch/runtime NodeSandboxExecutor', () => {
+  it('runs code in the checkout, keeps host secrets out, and refuses escapes', async (t) => {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatch-node-sandbox-'));
+    t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(workDir, 'seed.txt'), 'from the project');
 
-    const executor = new NodeSandboxExecutor(objectStore);
-    const session = await executor.openSession('owner-1', 'task_sandbox_1');
-
+    const session = await new NodeSandboxExecutor().openSession(workDir);
     try {
-      const seeded = await session.readFile('seed.txt');
-      assert.equal(seeded.content, 'hydrated from s3');
+      assert.equal((await session.readFile('seed.txt')).content, 'from the project');
 
       await assert.rejects(() => session.writeFile('../escape.txt', 'nope'), /traversal/i);
       await assert.rejects(() => session.runCommand('sh', ['-c', 'id']), /allowlist/i);
-      await assert.rejects(
-        () => session.runCommand('node', ['--require', '/etc/passwd']),
-        /not allowed/i,
-      );
-      await assert.rejects(
-        () => session.runCommand('ls', ['/etc']),
-        /disallowed host path/i,
-      );
+      await assert.rejects(() => session.runCommand('node', ['--require', '/etc/passwd']), /not allowed/i);
+      await assert.rejects(() => session.runCommand('ls', ['/etc']), /disallowed host path/i);
 
       const runRes = await session.runCode(
         'javascript',
@@ -328,20 +334,19 @@ fs.writeFileSync('out/result.json', JSON.stringify({ sum: 2 + 2, envLeak: Boolea
 console.log('SANDBOX_OK');`,
         'calc.mjs',
       );
-      assert.equal(runRes.exitCode, 0);
+      assert.equal(runRes.exitCode, 0, runRes.stderr);
       assert.ok(runRes.stdout.includes('SANDBOX_OK'));
-
-      const synced = await session.syncToObjectStore();
-      assert.ok(synced.includes('calc.mjs'));
-      assert.ok(synced.includes('out/result.json'));
     } finally {
       await session.dispose();
     }
 
-    const persisted = await objectStore.readFilePreview('owner-1', 'task_sandbox_1', 'out/result.json');
-    const parsed = JSON.parse(persisted.content) as { sum: number; envLeak: boolean };
+    const parsed = JSON.parse(fs.readFileSync(path.join(workDir, 'out/result.json'), 'utf8')) as {
+      sum: number;
+      envLeak: boolean;
+    };
     assert.equal(parsed.sum, 4);
     assert.equal(parsed.envLeak, false);
+    assert.equal(fs.existsSync(path.join(path.dirname(workDir), 'escape.txt')), false);
   });
 });
 

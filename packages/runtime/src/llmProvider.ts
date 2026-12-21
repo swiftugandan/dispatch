@@ -249,10 +249,53 @@ export function createDispatchFetch(
   };
 }
 
+/** How long a rate-limited request waits at most before it is sent again, and how often. */
+const RATE_LIMIT_MAX_WAIT_SECONDS = 60;
+const RATE_LIMIT_RETRIES = 5;
+
+/**
+ * Sends a rate-limited request (429) again after the pause the provider asks for, capped at a
+ * minute, so the agent continues as soon as the provider allows. The engine only sees the 429 if
+ * every retry is refused; on its own it would back off for several minutes, whatever the
+ * provider said. `onRateLimited` hears about each pause.
+ */
+export function retryRateLimits(
+  fetch: FxFetch,
+  onRateLimited?: (waitSeconds: number, attempt: number) => void,
+): FxFetch {
+  return async (input, init) => {
+    for (let attempt = 1; ; attempt++) {
+      const response = await fetch(input, init);
+      // A streamed request body cannot be sent twice.
+      const replayable = init?.body === undefined || init.body === null || typeof init.body === 'string';
+      if (response.status !== 429 || attempt > RATE_LIMIT_RETRIES || !replayable) return response;
+      const header = Number(response.headers.get('retry-after'));
+      const asked = Number.isFinite(header) && header > 0 ? header : 2 ** attempt;
+      const wait = Math.min(Math.ceil(asked), RATE_LIMIT_MAX_WAIT_SECONDS);
+      onRateLimited?.(wait, attempt);
+      await response.body?.cancel().catch(() => {});
+      await new Promise<void>((resolve, reject) => {
+        const signal = init?.signal;
+        if (signal?.aborted) return reject(signal.reason);
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, wait * 1000);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(signal?.reason);
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+  };
+}
+
 export async function resolveLlmEngineConfig(
   config: ServerConfig,
   requestedModel?: string | null,
   role: 'chief' | 'worker' = 'worker',
+  onRateLimited?: (waitSeconds: number, attempt: number) => void,
 ): Promise<ResolvedLlmEngineConfig> {
   const fallbackModel = role === 'chief' ? config.defaultChiefModel : config.defaultWorkerModel;
   const model =
@@ -271,7 +314,7 @@ export async function resolveLlmEngineConfig(
       providerLabel: 'gemini',
       model,
       apiKey: config.geminiApiKey,
-      fetch: createDispatchFetch('gemini', model, role),
+      fetch: retryRateLimits(createDispatchFetch('gemini', model, role), onRateLimited),
     };
   }
 
@@ -289,6 +332,6 @@ export async function resolveLlmEngineConfig(
     providerLabel: 'local_openai',
     model,
     apiKey: config.localLlmApiKey || 'ollama',
-    fetch: createDispatchFetch('local_openai', model, role),
+    fetch: retryRateLimits(createDispatchFetch('local_openai', model, role), onRateLimited),
   };
 }

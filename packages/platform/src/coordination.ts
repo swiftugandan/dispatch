@@ -13,6 +13,8 @@ export interface BoardEventPayload {
   ownerId: string;
   taskId?: string;
   actorId?: string;
+  /** Run or Elena turn a browser can attach to, for `run_started` and `chief_turn_started`. */
+  runId?: string;
   timestamp: string;
 }
 

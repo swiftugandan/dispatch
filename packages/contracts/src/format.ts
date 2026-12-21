@@ -13,16 +13,24 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function generateNextTaskCode(tasks: Array<Pick<BoardTaskDTO, 'code'>>): string {
-  let maxNum = 0;
-  for (const t of tasks) {
-    const match = t.code.match(/(\d+)$/);
-    if (match) {
-      const n = parseInt(match[1], 10);
-      if (n > maxNum) maxNum = n;
-    }
-  }
-  return `D-${String(maxNum + 1).padStart(2, '0')}`;
+/** The number in a task code: 7 for D-07, 0 when there is none. */
+export function taskNumberOf(code: string): number {
+  const match = /(\d+)$/.exec(code);
+  return match ? parseInt(match[1]!, 10) : 0;
+}
+
+export function formatTaskCode(n: number): string {
+  return `D-${String(n).padStart(2, '0')}`;
+}
+
+/**
+ * The next code after every task on the board and after `lastIssued`, the highest number ever
+ * issued (deleted tasks included), so a code is never reused.
+ */
+export function generateNextTaskCode(tasks: Array<Pick<BoardTaskDTO, 'code'>>, lastIssued = 0): string {
+  let maxNum = lastIssued;
+  for (const t of tasks) maxNum = Math.max(maxNum, taskNumberOf(t.code));
+  return formatTaskCode(maxNum + 1);
 }
 
 export function extractTaskRef(input: unknown): string {

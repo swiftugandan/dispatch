@@ -75,7 +75,7 @@ RUN rm -rf /app/node_modules/unkernel \
 FROM node:24-bookworm-slim AS runtime-base
 
 LABEL org.opencontainers.image.title="Dispatch" \
-      org.opencontainers.image.description="100% local-first, 12-factor agent Kanban board powered by Temporal, PostgreSQL, Redis, MinIO/S3, and unkernel" \
+      org.opencontainers.image.description="100% local-first, 12-factor agent Kanban board powered by Temporal, PostgreSQL, Redis, Forgejo and unkernel" \
       org.opencontainers.image.source="https://github.com/swiftugandan/dispatch" \
       org.opencontainers.image.licenses="MIT AND GPL-2.0-only"
 
@@ -130,9 +130,10 @@ FROM runtime-base AS runtime-worker
 ENV DISPATCH_ROLE=worker \
     PORT=3001 \
     SANDBOX_IMAGE_DIR=/opt/sandbox-image
-# python3 serves the lean SANDBOX_RUNTIME=node mode; the unkernel guest carries its own.
+# git checks out project repositories for each agent step. python3 serves the lean
+# SANDBOX_RUNTIME=node mode; the unkernel guest carries its own.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 \
+    && apt-get install -y --no-install-recommends git ca-certificates python3 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder --chown=10001:10001 /opt/sandbox-image /opt/sandbox-image
 COPY --from=prod-deps --chown=10001:10001 /app/node_modules ./node_modules
@@ -148,7 +149,7 @@ FROM runtime-base AS runtime-all
 ENV DISPATCH_ROLE=all \
     SANDBOX_IMAGE_DIR=/opt/sandbox-image
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 \
+    && apt-get install -y --no-install-recommends git ca-certificates python3 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder --chown=10001:10001 /opt/sandbox-image /opt/sandbox-image
 COPY --from=prod-deps --chown=10001:10001 /app/node_modules ./node_modules

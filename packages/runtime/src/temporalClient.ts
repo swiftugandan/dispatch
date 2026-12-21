@@ -1,32 +1,62 @@
-import { Client, Connection, WorkflowExecutionAlreadyStartedError } from '@temporalio/client';
+import { Client, Connection, WorkflowNotFoundError } from '@temporalio/client';
 import type {
-  AgentTaskWorkflowInput,
-  AgentTaskWorkflowState,
   ApprovalSignalPayload,
+  ChiefInput,
+  ChiefWorkflowInput,
+  ReviewSignalPayload,
+  RunTurnSignalPayload,
+  TaskWorkflowInput,
+  TaskWorkflowState,
 } from '@dispatch/contracts';
 import { injectTraceContext, type ServerConfig } from '@dispatch/platform';
 
-export class WorkflowAlreadyRunningError extends Error {
-  constructor(message = 'This task is already running live.') {
-    super(message);
-    this.name = 'WorkflowAlreadyRunningError';
-  }
+/** Signals a task workflow accepts, with their payloads. */
+export interface TaskSignals {
+  runTurnSignal: RunTurnSignalPayload;
+  approvalSignal: ApprovalSignalPayload;
+  stopTurnSignal: undefined;
+  reviewSignal: ReviewSignalPayload;
+  hostEventSignal: undefined;
+  discardSignal: undefined;
 }
 
+/**
+ * The only door into durable orchestration. Every caller (API routes, Elena's turns, webhooks)
+ * talks to task and chief workflows through this interface, so starting a workflow on first use
+ * and routing signals stay in one place.
+ */
 export interface TemporalOrchestrator {
   ping(): Promise<boolean>;
   close(): Promise<void>;
-  startTaskRun(input: AgentTaskWorkflowInput): Promise<{ workflowId: string; runId: string }>;
-  signalApproval(workflowId: string, payload: ApprovalSignalPayload): Promise<void>;
-  signalSteer(workflowId: string, guidance: string): Promise<void>;
-  queryRunState(workflowId: string): Promise<AgentTaskWorkflowState | null>;
-  cancelTaskRun(workflowId: string): Promise<void>;
+  /** Delivers a signal to the task's workflow, starting the workflow if it is not running. */
+  signalTask<K extends keyof TaskSignals>(
+    ownerId: string,
+    taskId: string,
+    signal: K,
+    payload: TaskSignals[K],
+  ): Promise<void>;
+  /** Delivers a signal only if the task's workflow is running; returns whether it was. */
+  signalRunningTask<K extends keyof TaskSignals>(
+    ownerId: string,
+    taskId: string,
+    signal: K,
+    payload: TaskSignals[K],
+  ): Promise<boolean>;
+  queryTaskState(ownerId: string, taskId: string): Promise<TaskWorkflowState | null>;
+  sendChiefInput(ownerId: string, input: ChiefInput): Promise<void>;
+  stopChiefTurn(ownerId: string, turnId: string): Promise<void>;
+}
+
+function safeId(value: string, max: number): string {
+  return value.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, max);
 }
 
 export function buildTaskWorkflowId(ownerId: string, taskId: string): string {
-  const safeOwner = ownerId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
-  const safeTask = taskId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
-  return `dispatch-task-${safeOwner}-${safeTask}`;
+  return `dispatch-task-${safeId(ownerId, 48)}-${safeId(taskId, 64)}`;
+}
+
+export function buildChiefWorkflowId(ownerId: string): string {
+  return `dispatch-chief-${safeId(ownerId, 48)}`;
 }
 
 export class TemporalClientOrchestrator implements TemporalOrchestrator {
@@ -48,10 +78,7 @@ export class TemporalClientOrchestrator implements TemporalOrchestrator {
       });
     }
     const connection = await this.connectionPromise;
-    this.client = new Client({
-      connection,
-      namespace: this.config.temporalNamespace,
-    });
+    this.client = new Client({ connection, namespace: this.config.temporalNamespace });
     return this.client;
   }
 
@@ -75,58 +102,75 @@ export class TemporalClientOrchestrator implements TemporalOrchestrator {
     if (conn) await conn.close().catch(() => {});
   }
 
-  async startTaskRun(
-    input: AgentTaskWorkflowInput,
-  ): Promise<{ workflowId: string; runId: string }> {
+  async signalTask<K extends keyof TaskSignals>(
+    ownerId: string,
+    taskId: string,
+    signal: K,
+    payload: TaskSignals[K],
+  ): Promise<void> {
     const client = await this.getClient();
-    const workflowId = buildTaskWorkflowId(input.ownerId, input.taskId);
-    const propagatedTrace = input.traceContext ?? injectTraceContext();
-    const payload: AgentTaskWorkflowInput =
-      Object.keys(propagatedTrace).length > 0
-        ? { ...input, traceContext: propagatedTrace }
-        : input;
+    const trace = injectTraceContext();
+    const input: TaskWorkflowInput = {
+      ownerId,
+      taskId,
+      ...(Object.keys(trace).length > 0 ? { traceContext: trace } : {}),
+    };
+    await client.workflow.signalWithStart('TaskWorkflow', {
+      taskQueue: this.config.temporalTaskQueue,
+      workflowId: buildTaskWorkflowId(ownerId, taskId),
+      args: [input],
+      signal: signal as string,
+      signalArgs: (payload === undefined ? [] : [payload]) as unknown[],
+      workflowIdReusePolicy: 'ALLOW_DUPLICATE',
+    });
+  }
+
+  async signalRunningTask<K extends keyof TaskSignals>(
+    ownerId: string,
+    taskId: string,
+    signal: K,
+    payload: TaskSignals[K],
+  ): Promise<boolean> {
+    const client = await this.getClient();
     try {
-      await client.workflow.start('AgentTaskWorkflow', {
-        taskQueue: this.config.temporalTaskQueue,
-        workflowId,
-        args: [payload],
-        workflowIdReusePolicy: 'ALLOW_DUPLICATE',
-        workflowIdConflictPolicy: 'FAIL',
-      });
-      return { workflowId, runId: input.runId };
+      const handle = client.workflow.getHandle(buildTaskWorkflowId(ownerId, taskId));
+      await handle.signal(signal, ...(payload === undefined ? [] : [payload]));
+      return true;
     } catch (err) {
-      if (err instanceof WorkflowExecutionAlreadyStartedError) {
-        throw new WorkflowAlreadyRunningError();
-      }
+      if (err instanceof WorkflowNotFoundError) return false;
       throw err;
     }
   }
 
-  async signalApproval(workflowId: string, payload: ApprovalSignalPayload): Promise<void> {
-    const client = await this.getClient();
-    const handle = client.workflow.getHandle(workflowId);
-    await handle.signal('approvalSignal', payload);
-  }
-
-  async signalSteer(workflowId: string, guidance: string): Promise<void> {
-    const client = await this.getClient();
-    const handle = client.workflow.getHandle(workflowId);
-    await handle.signal('steerSignal', { guidance });
-  }
-
-  async queryRunState(workflowId: string): Promise<AgentTaskWorkflowState | null> {
+  async queryTaskState(ownerId: string, taskId: string): Promise<TaskWorkflowState | null> {
     try {
       const client = await this.getClient();
-      const handle = client.workflow.getHandle(workflowId);
-      return await handle.query<AgentTaskWorkflowState>('runStateQuery');
+      const handle = client.workflow.getHandle(buildTaskWorkflowId(ownerId, taskId));
+      return await handle.query<TaskWorkflowState>('taskStateQuery');
     } catch {
       return null;
     }
   }
 
-  async cancelTaskRun(workflowId: string): Promise<void> {
+  async sendChiefInput(ownerId: string, input: ChiefInput): Promise<void> {
     const client = await this.getClient();
-    const handle = client.workflow.getHandle(workflowId);
-    await handle.cancel();
+    const args: ChiefWorkflowInput = { ownerId };
+    await client.workflow.signalWithStart('ChiefWorkflow', {
+      taskQueue: this.config.temporalTaskQueue,
+      workflowId: buildChiefWorkflowId(ownerId),
+      args: [args],
+      signal: 'chiefInputSignal',
+      signalArgs: [input],
+      workflowIdReusePolicy: 'ALLOW_DUPLICATE',
+    });
+  }
+
+  async stopChiefTurn(ownerId: string, turnId: string): Promise<void> {
+    const client = await this.getClient();
+    try {
+      await client.workflow.getHandle(buildChiefWorkflowId(ownerId)).signal('chiefStopSignal', turnId);
+    } catch (err) {
+      if (!(err instanceof WorkflowNotFoundError)) throw err;
+    }
   }
 }

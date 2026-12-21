@@ -1,19 +1,8 @@
 import crypto from 'crypto';
 import { AppError, type WorkerActorId } from '@dispatch/contracts';
 import type { DatabaseStore } from '@dispatch/db';
-import {
-  withSpan,
-  type CoordinationStore,
-  type ServerConfig,
-} from '@dispatch/platform';
-import {
-  WorkflowAlreadyRunningError,
-  buildTaskWorkflowId,
-  normalizeAgentOverrides,
-  normalizeBoardTasks,
-  normalizeMcpConnectors,
-  type TemporalOrchestrator,
-} from '@dispatch/runtime';
+import { withSpan, type CoordinationStore, type ServerConfig } from '@dispatch/platform';
+import { buildTaskWorkflowId, type TemporalOrchestrator } from '@dispatch/runtime';
 
 export interface AgentRunServiceDeps {
   config: ServerConfig;
@@ -22,6 +11,12 @@ export interface AgentRunServiceDeps {
   temporal: TemporalOrchestrator | null;
 }
 
+const RUN_META_TTL_SECONDS = 3600;
+
+/**
+ * Starts, stops and steers specialist turns. Each task's workflow owns its turns; this service
+ * only signals it and lets a browser follow the turn's event stream.
+ */
 export class AgentRunService {
   private readonly deps: AgentRunServiceDeps;
 
@@ -33,114 +28,63 @@ export class AgentRunService {
     return this.deps.coord;
   }
 
-  async startSpecialistRun(
-    ownerId: string,
-    body: Record<string, unknown> & {
-      task: { id: string };
-      actorId: WorkerActorId;
-      model?: string;
-    },
-  ): Promise<{ runId: string; workflowId: string }> {
-    const { temporal, coord, db, config } = this.deps;
-    if (!temporal || !coord) {
+  private require() {
+    const { temporal, coord, db } = this.deps;
+    if (!temporal || !coord || !db) {
       throw new AppError(
         503,
         'EXECUTION_ENGINE_UNAVAILABLE',
-        'Temporal and Redis must be configured to run durable specialist workflows.',
+        'PostgreSQL, Temporal and Redis must be configured to run specialists.',
       );
     }
+    return { temporal, coord, db };
+  }
 
-    const normalizedTask = normalizeBoardTasks([body.task])[0];
-    if (!normalizedTask) {
-      throw new AppError(400, 'INVALID_TASK', 'Valid task payload is required.');
-    }
-
-    const taskId = normalizedTask.id;
-    const actorId = body.actorId;
-    const runId = `run_${crypto.randomBytes(10).toString('hex')}`;
-    const workflowId = buildTaskWorkflowId(ownerId, taskId);
-
+  async startSpecialistRun(
+    ownerId: string,
+    body: { taskId: string; actorId: WorkerActorId; model?: string },
+  ): Promise<{ runId: string }> {
+    const { temporal, coord, db } = this.require();
+    const { taskId, actorId } = body;
     return withSpan(
       'agent.start_specialist_run',
       { 'dispatch.owner_id': ownerId, 'dispatch.task_id': taskId, 'dispatch.actor_id': actorId },
       async () => {
-        const boardTasks =
-          Array.isArray(body.boardTasks) && body.boardTasks.length > 0
-            ? normalizeBoardTasks(body.boardTasks)
-            : db
-              ? await db.listTasks(ownerId)
-              : [normalizedTask];
-
-        const agentOverrides = normalizeAgentOverrides(
-          body.agentOverrides ?? (db ? await db.getAgentOverrides(ownerId) : {}),
-        );
-        const mcpConnectors = normalizeMcpConnectors(
-          body.mcpConnectors ?? (db ? await db.listMcpConnectors(ownerId) : []),
-          { allowLocalUrls: config.mcpAllowLocalUrls },
-        );
-
-        const activeKey = `dispatch:active:${ownerId}:${taskId}`;
-        const activePayload = JSON.stringify({
-          runId,
-          workflowId,
-          actorId,
-          startedAt: Date.now(),
-        });
-        const hadExistingActive = (await coord.get(activeKey)) !== null;
-
+        const task = await db.getTask(ownerId, taskId);
+        if (!task) throw new AppError(404, 'TASK_NOT_FOUND', 'Task not found.');
+        if (await coord.get(`dispatch:active:${ownerId}:${taskId}`)) {
+          throw new AppError(409, 'TASK_ALREADY_RUNNING', 'This task is already running live.');
+        }
+        const runId = `run_${crypto.randomBytes(10).toString('hex')}`;
+        // Registered before the workflow picks the turn up so the caller can attach at once.
         await coord.setEx(
           `dispatch:run:meta:${runId}`,
-          3600,
-          JSON.stringify({ ownerId, taskId, actorId, workflowId }),
+          RUN_META_TTL_SECONDS,
+          JSON.stringify({ ownerId, taskId, actorId, workflowId: buildTaskWorkflowId(ownerId, taskId) }),
         );
-        if (!hadExistingActive) {
-          await coord.setEx(activeKey, 3600, activePayload);
-        }
-
         try {
-          await temporal.startTaskRun({
+          await temporal.signalTask(ownerId, taskId, 'runTurnSignal', {
             runId,
-            ownerId,
-            taskId,
             actorId,
-            task: normalizedTask,
-            boardTasks,
-            model: typeof body.model === 'string' ? body.model : undefined,
-            agentOverrides,
-            mcpConnectors,
+            reason: task.revisionCount > 0 && task.chiefNotes ? { kind: 'revision', notes: task.chiefNotes } : { kind: 'assignment' },
+            ...(body.model && body.model !== 'default' ? { model: body.model } : {}),
           });
         } catch (err) {
           await coord.del(`dispatch:run:meta:${runId}`).catch(() => {});
-          if (!hadExistingActive) {
-            const cur = await coord.get(activeKey).catch(() => null);
-            if (cur) {
-              try {
-                const parsed = JSON.parse(cur) as { runId?: string };
-                if (parsed.runId === runId) {
-                  await coord.del(activeKey).catch(() => {});
-                }
-              } catch {
-                // ignore malformed value
-              }
-            }
-          }
-          if (err instanceof WorkflowAlreadyRunningError) {
-            throw new AppError(409, 'TASK_ALREADY_RUNNING', 'This task is already running live.');
-          }
           throw new AppError(
             503,
             'TEMPORAL_START_FAILED',
-            err instanceof Error ? err.message : 'Could not start Temporal workflow.',
+            err instanceof Error ? err.message : 'Could not start the task workflow.',
           );
         }
-
-        if (hadExistingActive) {
-          await coord.setEx(activeKey, 3600, activePayload);
-        }
-
-        return { runId, workflowId };
+        return { runId };
       },
     );
+  }
+
+  async stopRun(ownerId: string, taskId: string): Promise<boolean> {
+    const { temporal } = this.require();
+    return temporal.signalRunningTask(ownerId, taskId, 'stopTurnSignal', undefined);
   }
 
   async verifyStreamAccess(ownerId: string, runId: string): Promise<CoordinationStore> {
@@ -196,27 +140,19 @@ export class AgentRunService {
     taskId: string,
     guidance: string,
   ): Promise<{ actorId: WorkerActorId; taskId: string; runId: string }> {
-    const { coord, temporal } = this.deps;
-    if (!coord || !temporal) {
-      throw new AppError(
-        503,
-        'EXECUTION_ENGINE_UNAVAILABLE',
-        'Temporal and Redis are required to steer active runs.',
-      );
-    }
+    const { coord } = this.require();
     const activeRaw = await coord.get(`dispatch:active:${ownerId}:${taskId}`);
     if (!activeRaw) {
       throw new AppError(404, 'ACTIVE_TURN_NOT_FOUND', 'No active turn found for this task.');
     }
-    let active: { runId: string; workflowId: string; actorId: WorkerActorId };
+    let active: { runId: string; actorId: WorkerActorId };
     try {
       active = JSON.parse(activeRaw) as typeof active;
     } catch {
       throw new AppError(404, 'ACTIVE_TURN_NOT_FOUND', 'Active run metadata expired.');
     }
-
+    // The running step drains this list and hands each note to the agent mid-turn.
     await coord.pushSteer(active.runId, guidance);
-    await temporal.signalSteer(active.workflowId, guidance).catch(() => {});
     return { actorId: active.actorId, taskId, runId: active.runId };
   }
 }

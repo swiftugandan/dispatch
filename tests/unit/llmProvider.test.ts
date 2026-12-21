@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { adaptOpenAiChatBody } from '@dispatch/runtime';
+import { adaptOpenAiChatBody, retryRateLimits } from '@dispatch/runtime';
 
 test('GPT-5 and o-series requests use max_completion_tokens and drop sampling params', () => {
   const out = JSON.parse(
@@ -29,4 +29,34 @@ test('Azure content-filter-only stream chunks are dropped, content and usage chu
   assert.equal(isEmptyOpenAiStreamEvent(content), false);
   assert.equal(isEmptyOpenAiStreamEvent(usage), false);
   assert.equal(isEmptyOpenAiStreamEvent('data: [DONE]'), false);
+});
+
+test('a rate-limited model request is sent again after the pause the provider asks for', async () => {
+  const answers = [new Response('slow down', { status: 429, headers: { 'retry-after': '1' } }), new Response('{}', { status: 200 })];
+  const calls: number[] = [];
+  const waits: number[] = [];
+  const fetch = retryRateLimits(
+    async () => {
+      calls.push(Date.now());
+      return answers.shift()!;
+    },
+    (wait) => waits.push(wait),
+  );
+  const response = await fetch('https://model.test/v1/chat/completions', { method: 'POST', body: '{"model":"m"}' });
+  assert.equal(response.status, 200);
+  assert.deepEqual(waits, [1]);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1]! - calls[0]! >= 950, 'it waits as long as asked');
+});
+
+test('a rate-limited request whose body cannot be sent twice goes back to the engine', async () => {
+  let calls = 0;
+  const fetch = retryRateLimits(async () => {
+    calls++;
+    return new Response('slow down', { status: 429, headers: { 'retry-after': '1' } });
+  });
+  const body = new ReadableStream({ start: (c) => c.close() });
+  const response = await fetch('https://model.test/v1/chat/completions', { method: 'POST', body, duplex: 'half' } as RequestInit);
+  assert.equal(response.status, 429);
+  assert.equal(calls, 1);
 });

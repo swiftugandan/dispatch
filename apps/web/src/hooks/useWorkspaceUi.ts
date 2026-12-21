@@ -11,10 +11,12 @@ const isWorkspacePath = () => normalizedPath() === WORKSPACE_PATH;
 export function useWorkspaceUi(options: {
   isAuthenticated: boolean;
   tasks: StoredTask[];
+  /** The owner's default project, which holds every card without a project of its own. */
+  defaultProjectId: string | null;
   tasksRef: { current: StoredTask[] };
   onSetChiefDraft: (prompt: string) => void;
 }) {
-  const { isAuthenticated, tasks, tasksRef, onSetChiefDraft } = options;
+  const { isAuthenticated, tasks, defaultProjectId, tasksRef, onSetChiefDraft } = options;
 
   // The URL is the source of truth: "/" is the landing page and "/workspace" is the board,
   // so a browser refresh stays on the page the user was viewing.
@@ -36,6 +38,7 @@ export function useWorkspaceUi(options: {
   const [filterActor, setFilterActor] = useState<ActorId | 'all'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [priorityFilter, setPriorityFilter] = useState<PriorityLevel | 'all'>('all');
+  const [projectFilter, setProjectFilter] = useState<string | 'all'>('all');
   const [viewMode, setViewMode] = useState<WorkspaceViewMode>('board');
   const [chiefDockCollapsed, setChiefDockCollapsed] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
@@ -76,6 +79,7 @@ export function useWorkspaceUi(options: {
     setFilterActor('all');
     setSearchQuery('');
     setPriorityFilter('all');
+    setProjectFilter('all');
   }, []);
 
   const filteredTasks = useMemo(() => {
@@ -87,13 +91,16 @@ export function useWorkspaceUi(options: {
       if (priorityFilter !== 'all' && t.priority !== priorityFilter) {
         return false;
       }
+      if (projectFilter !== 'all' && (t.projectId ?? defaultProjectId) !== projectFilter) {
+        return false;
+      }
       if (q) {
         const hay = `${t.code} ${t.title} ${t.description}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [tasks, filterActor, priorityFilter, searchQuery]);
+  }, [tasks, filterActor, priorityFilter, projectFilter, defaultProjectId, searchQuery]);
 
   const orderedNavTasks = useMemo(() => {
     return [...filteredTasks].sort((a, b) => {
@@ -103,7 +110,10 @@ export function useWorkspaceUi(options: {
   }, [filteredTasks]);
 
   const hasActiveFilters =
-    filterActor !== 'all' || priorityFilter !== 'all' || searchQuery.trim().length > 0;
+    filterActor !== 'all' ||
+    priorityFilter !== 'all' ||
+    projectFilter !== 'all' ||
+    searchQuery.trim().length > 0;
 
   const selectedTask = selectedTaskId ? tasks.find((t) => t.id === selectedTaskId) ?? null : null;
   const selectedIndex = selectedTask
@@ -156,6 +166,8 @@ export function useWorkspaceUi(options: {
     setSearchQuery,
     priorityFilter,
     setPriorityFilter,
+    projectFilter,
+    setProjectFilter,
     viewMode,
     setViewMode,
     chiefDockCollapsed,

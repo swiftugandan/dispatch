@@ -9,6 +9,7 @@ import {
 } from '@dispatch/contracts';
 import type { SandboxSession } from '../sandboxExecutor.js';
 import { clampString } from '../sse.js';
+import { buildProjectTools, type ProjectToolContext } from './projectTools.js';
 import { buildLiveResearchTools } from './researchTools.js';
 import { buildWorkspaceTools } from './workspaceTools.js';
 
@@ -25,7 +26,14 @@ export function buildWorkerInstructions(
     : DEFAULT_AGENT_INSTRUCTIONS[actorId];
 
   const computeGuidance = hasComputeWorkspace
-    ? `- Compute workspace: You have an isolated per-task sandbox (write_file, read_file, list_files, delete_file, run_code for JavaScript/TypeScript/Python, and allowlisted run_command). Use it to actually write, run, test, and verify scripts, calculations, or generated artifacts—never fake execution output. Mention created filenames in your deliverable so the user can inspect/download them in the card’s Files tab.`
+    ? [
+        `- Project workspace: You work in a checkout of the task's project, shared with the rest of the team through version control. Files you write with write_file and delete_file become this task's change to the project. Your work is saved automatically as you go; there is nothing to commit or push.`,
+        `- Read the project before you change it: list_files and read_file show what is there, git_log shows recent history, and list_project_activity shows which files other open tasks are changing. Keep your change focused on your task and avoid reformatting files you do not need to touch.`,
+        `- Use run_code (JavaScript, TypeScript or Python) and the allowlisted run_command to actually build, run, test and verify your work. Never fake execution output.`,
+        `- Prose (Markdown, notes, chapters, reports): write one sentence per line. Readers see the rendered text; one sentence per line keeps changes small and lets teammates edit neighbouring sentences without conflicts.`,
+        `- Before you submit, review your change with git_diff and describe it with set_change_summary. When the project's latest state has been merged into your work, list_conflicts shows files with conflict markers; resolve every one before you submit.`,
+        `- Work that changes no files (an answer, a recommendation, a review) is fine: submit it as your deliverable and leave the project untouched.`,
+      ].join('\n')
     : '';
 
   return [
@@ -47,10 +55,10 @@ export function buildWorkerTools(
   actorId: WorkerActorId,
   boardTasks: BoardTaskDTO[],
   onProgress: (status: string) => void,
-  onDeliverable: (content: string) => void,
+  onDeliverable: (content: string, summary: string) => void,
   sandboxSession?: SandboxSession,
   abortSignal?: AbortSignal,
-  options: { offlineMode?: boolean } = {},
+  options: { offlineMode?: boolean; searchUrl?: string; project?: ProjectToolContext } = {},
 ): FxTool[] {
   const logToolByActor: Record<WorkerActorId, { name: string; desc: string; arg: string }> = {
     sora: {
@@ -78,8 +86,9 @@ export function buildWorkerTools(
   const logMeta = logToolByActor[actorId];
 
   return [
-    ...buildLiveResearchTools(onProgress, { offlineMode: options.offlineMode }),
+    ...buildLiveResearchTools(onProgress, { offlineMode: options.offlineMode, searchUrl: options.searchUrl }),
     ...(sandboxSession ? buildWorkspaceTools(sandboxSession, onProgress, abortSignal) : []),
+    ...(options.project ? buildProjectTools(options.project, onProgress) : []),
     {
       name: 'inspect_board_deliverable',
       description:
@@ -140,7 +149,15 @@ export function buildWorkerTools(
         },
         required: ['summary', 'markdown'],
       },
-      execute: (input: Record<string, unknown>) => {
+      execute: async (input: Record<string, unknown>) => {
+        if (options.project) {
+          const unresolved = await options.project.conflicts().catch(() => [] as string[]);
+          if (unresolved.length > 0) {
+            return {
+              error: `These files still contain conflict markers: ${unresolved.join(', ')}. Resolve them before you submit.`,
+            };
+          }
+        }
         const rawMarkdown =
           typeof input?.markdown === 'string' ? input.markdown : String(input?.markdown ?? '');
         if (!rawMarkdown.trim()) {
@@ -152,7 +169,7 @@ export function buildWorkerTools(
         const truncated = originalChars > VALIDATION_LIMITS.deliverableMax;
         const markdown = rawMarkdown.slice(0, VALIDATION_LIMITS.deliverableMax);
         const summary = clampString(input?.summary, 180);
-        onDeliverable(markdown);
+        onDeliverable(markdown, summary);
         onProgress(summary || 'Deliverable ready for Elena');
         return {
           saved: true,
@@ -161,7 +178,7 @@ export function buildWorkerTools(
           truncated,
           ...(truncated
             ? {
-                warning: `Deliverable exceeded ${VALIDATION_LIMITS.deliverableMax} characters and was truncated. Tighten wording or move large artifacts to workspace files.`,
+                warning: `Deliverable exceeded ${VALIDATION_LIMITS.deliverableMax} characters and was truncated. Tighten wording or move long material into project files.`,
               }
             : {}),
           summary,

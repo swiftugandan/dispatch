@@ -8,4 +8,4 @@ export * from './services/authService.js';
 export * from './services/boardService.js';
 export * from './services/chiefChatService.js';
 export * from './services/mcpService.js';
-export * from './services/workspaceService.js';
+export * from './services/projectService.js';

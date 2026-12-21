@@ -7,6 +7,12 @@ import { fileURLToPath } from 'node:url';
 /** Alpine packages baked into the sandbox guest, so agents get real runtimes with no network. */
 export const UNKERNEL_IMAGE_PACKAGES = ['python3', 'nodejs', 'npm', 'jq'] as const;
 
+/**
+ * Global npm packages baked in too. TypeScript projects need `tsc` to type-check, and the guest
+ * has no network at run time to install it. Node's types match the guest's Node major version.
+ */
+export const UNKERNEL_IMAGE_NPM_PACKAGES = ['typescript@5', '@types/node@24'] as const;
+
 const DISTRO_FILE = 'alpine.erofs';
 /** The data disk as a gzipped sparse image of its used blocks, so it ships as ~100 MB, not 4 GiB. */
 const DATA_DISK_ARCHIVE = 'data.kwsparse.gz';
@@ -127,7 +133,12 @@ export async function buildUnkernelImage(
     await sh("sed 's#/main$#/community#' /etc/apk/repositories >> /etc/apk/repositories");
     log(`installing ${UNKERNEL_IMAGE_PACKAGES.join(', ')}`);
     await sh(`apk add --no-progress ${UNKERNEL_IMAGE_PACKAGES.join(' ')}`);
-    log(await sh('python3 --version && node --version && npm --version'));
+    log(`installing ${UNKERNEL_IMAGE_NPM_PACKAGES.join(', ')} with npm`);
+    await sh(`npm install --global --no-fund --no-audit ${UNKERNEL_IMAGE_NPM_PACKAGES.join(' ')}`);
+    // tsc includes every `node_modules/@types` folder in or above the project, and projects are
+    // mounted at /workspace, so a root-level link gives every project Node's types.
+    await sh('mkdir -p /node_modules && ln -sfn "$(npm root --global)/@types" /node_modules/@types');
+    log(await sh('python3 --version && node --version && npm --version && tsc --version'));
     await vm.sync();
   } finally {
     vm.stop();

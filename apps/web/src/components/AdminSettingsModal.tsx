@@ -4,6 +4,7 @@ import { McpConnectorsPanel } from './McpConnectorsPanel';
 import { GeneralSettingsTab } from './admin/GeneralSettingsTab';
 import { AgentsSettingsTab } from './admin/AgentsSettingsTab';
 import { ComputeSettingsTab } from './admin/ComputeSettingsTab';
+import { ProjectsSettingsTab } from './admin/ProjectsSettingsTab';
 import { DataAccessTab } from './admin/DataAccessTab';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import {
@@ -19,7 +20,7 @@ import {
   type WorkspaceSettingsDTO,
 } from '@dispatch/contracts';
 
-type SettingsTab = 'general' | 'agents' | 'connectors' | 'compute' | 'data';
+type SettingsTab = 'general' | 'projects' | 'agents' | 'connectors' | 'compute' | 'data';
 
 interface AdminSettingsModalProps {
   open: boolean;
@@ -53,6 +54,7 @@ interface AdminSettingsModalProps {
 
 const TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: 'general', label: 'General' },
+  { id: 'projects', label: 'Projects' },
   { id: 'agents', label: 'Agents' },
   { id: 'connectors', label: 'Connectors' },
   { id: 'compute', label: 'Compute' },
@@ -321,7 +323,7 @@ export function AdminSettingsModal({
     try {
       await onClearDoneTasks();
       setConfirmClearDone(false);
-      setActionFeedback('Completed cards and their temporary sandbox files were removed.');
+      setActionFeedback('Done cards were removed.');
     } catch (err) {
       setActionFeedback(err instanceof Error ? err.message : 'Could not remove completed cards.');
     } finally {
@@ -508,6 +510,8 @@ export function AdminSettingsModal({
               />
             )}
 
+            {activeTab === 'projects' && <ProjectsSettingsTab />}
+
             {activeTab === 'connectors' && (
               <McpConnectorsPanel
                 connectors={mcpConnectors}
@@ -599,7 +603,7 @@ export function AdminSettingsModal({
             >
               Close
             </button>
-            {activeTab !== 'connectors' && (
+            {activeTab !== 'connectors' && activeTab !== 'projects' && (
               <button
                 type="button"
                 disabled={saving || !isDirty}

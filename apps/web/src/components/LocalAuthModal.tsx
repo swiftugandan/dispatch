@@ -132,7 +132,7 @@ export function LocalAuthModal({
         {!databaseReady ? (
           <div className="p-6 space-y-4">
             <p className="text-[13.5px] leading-relaxed text-[#4B5563]">
-              Dispatch runs 100% locally against PostgreSQL, Redis, MinIO, Temporal, and Ollama (or
+              Dispatch runs 100% locally against PostgreSQL, Redis, Temporal, Forgejo, and Ollama (or
               optional Gemini). Start the local Docker Compose stack to unlock the interactive
               board:
             </p>

@@ -6,11 +6,11 @@ import {
   loadServerConfig,
   type CoordinationStore,
   type ServerConfig,
-  type WorkspaceObjectStore,
 } from '@dispatch/platform';
 import {
   PostgresMcpVaultStore,
   type McpVaultStore,
+  type ProjectService,
   type TemporalOrchestrator,
 } from '@dispatch/runtime';
 import { createLocalAuthMiddleware } from './auth/localAuth.js';
@@ -26,14 +26,14 @@ import { createAgentRouter } from './routes/agentRouter.js';
 import { createAuthRouter } from './routes/authRouter.js';
 import { createBoardRouter } from './routes/boardRouter.js';
 import { createMcpRouter } from './routes/mcpRouter.js';
-import { createWorkspaceRouter } from './routes/workspaceRouter.js';
+import { createProjectRouter } from './routes/projectRouter.js';
 import { AdminService } from './services/adminService.js';
 import { AgentRunService } from './services/agentRunService.js';
 import { AuthService } from './services/authService.js';
 import { BoardService } from './services/boardService.js';
 import { ChiefChatService } from './services/chiefChatService.js';
 import { McpService } from './services/mcpService.js';
-import { WorkspaceService } from './services/workspaceService.js';
+import { ProjectApiService } from './services/projectService.js';
 
 export interface CreateAppOptions {
   config?: ServerConfig;
@@ -41,7 +41,8 @@ export interface CreateAppOptions {
   coord?: CoordinationStore | null;
   vault?: McpVaultStore | null;
   temporal?: TemporalOrchestrator | null;
-  objectStore?: WorkspaceObjectStore | null;
+  /** Projects on the configured code host; null when none is configured. */
+  projects?: ProjectService | null;
   authMiddleware?: RequestHandler;
   rateLimiter?: RateLimitBackend;
   bootTimeMs?: number;
@@ -61,7 +62,7 @@ export function createApp(options: CreateAppOptions = {}): CreatedApp {
   const db = options.db ?? null;
   const coord = options.coord ?? null;
   const temporal = options.temporal ?? null;
-  const objectStore = options.objectStore ?? null;
+  const projects = options.projects ?? null;
   const vault =
     options.vault !== undefined
       ? options.vault
@@ -81,17 +82,17 @@ export function createApp(options: CreateAppOptions = {}): CreatedApp {
     db,
     coord,
     temporal,
-    objectStore,
+    projects,
     isDraining: () => draining,
     bootTimeMs,
     getBackendInfoFn: options.getBackendInfoFn,
   });
   const authService = new AuthService({ config, db });
-  const boardService = new BoardService({ config, db, coord, objectStore });
+  const projectService = new ProjectApiService({ config, db, projects, temporal });
+  const boardService = new BoardService({ config, db, coord, projectService, temporal });
   const mcpService = new McpService({ config, vault, coord, temporal });
   const agentRunService = new AgentRunService({ config, db, coord, temporal });
-  const chiefChatService = new ChiefChatService({ config, db, coord, vault, temporal });
-  const workspaceService = new WorkspaceService(objectStore);
+  const chiefChatService = new ChiefChatService({ db, coord, temporal });
 
   app.set('trust proxy', config.trustProxy);
   app.disable('x-powered-by');
@@ -99,11 +100,17 @@ export function createApp(options: CreateAppOptions = {}): CreatedApp {
   app.use(cookieParser());
   app.use(requestContextMiddleware);
 
+  // Webhook signatures cover the exact bytes received, so that route keeps the raw body.
+  const webhookParser = express.json({
+    limit: '2mb',
+    verify: (req, _res, buf) => {
+      (req as typeof req & { rawBody?: Buffer }).rawBody = Buffer.from(buf);
+    },
+  });
   const standardJsonParser = express.json({ limit: '256kb' });
-  const largeJsonParser = express.json({ limit: '8mb' });
   app.use((req, res, next) => {
-    if (req.path === '/api/chief/chat' || req.path === '/api/agent/run') {
-      largeJsonParser(req, res, next);
+    if (req.path === '/api/hooks/code-host') {
+      webhookParser(req, res, next);
       return;
     }
     standardJsonParser(req, res, next);
@@ -114,7 +121,7 @@ export function createApp(options: CreateAppOptions = {}): CreatedApp {
   app.use(createBoardRouter({ boardService, authMiddleware, rateLimiter }));
   app.use(createMcpRouter({ config, mcpService, authMiddleware, rateLimiter }));
   app.use(createAgentRouter({ agentRunService, chiefChatService, authMiddleware, rateLimiter }));
-  app.use(createWorkspaceRouter({ workspaceService, authMiddleware, rateLimiter }));
+  app.use(createProjectRouter({ projectService, authMiddleware, rateLimiter }));
 
   app.use(apiErrorHandler);
 

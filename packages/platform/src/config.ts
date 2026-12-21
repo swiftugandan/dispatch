@@ -1,7 +1,10 @@
+import os from 'os';
+
 export type DispatchRole = 'api' | 'worker' | 'all' | 'migrate';
 export type AuthMode = 'local_owner' | 'local_password';
 export type LlmProviderMode = 'local_openai' | 'gemini';
 export type SandboxRuntimeMode = 'unkernel' | 'node';
+export type CodeHostMode = 'forgejo' | 'github' | 'none';
 
 export interface PublicRuntimeConfig {
   authMode: AuthMode;
@@ -29,6 +32,8 @@ export interface ServerConfig {
   sessionSecret: string;
   mcpCredentialKey: string;
   offlineMode: boolean;
+  /** Base URL of a SearXNG instance for general web search; empty leaves only news search. */
+  searchUrl: string;
   mcpAllowLocalUrls: boolean;
   llmProvider: LlmProviderMode;
   localLlmBaseUrl: string;
@@ -45,12 +50,32 @@ export interface ServerConfig {
   temporalTaskQueue: string;
   temporalApiKey: string;
   temporalTls: boolean;
-  objectStorageEndpoint: string;
-  objectStorageRegion: string;
-  objectStorageBucket: string;
-  objectStorageAccessKeyId: string;
-  objectStorageSecretAccessKey: string;
-  objectStorageForcePathStyle: boolean;
+  /** Where project repositories live. `none` disables git workspaces (tests only). */
+  codeHost: CodeHostMode;
+  /** Forgejo base URL as the API and workers reach it (also used for git). */
+  forgejoUrl: string;
+  /** Forgejo base URL as people's browsers reach it; defaults to `forgejoUrl`. */
+  forgejoPublicUrl: string;
+  /** Bot token, or the path of a file that holds it (the Docker secrets convention). */
+  forgejoToken: string;
+  forgejoTokenFile: string;
+  /** Organisation that owns project repositories. */
+  forgejoOrg: string;
+  /** Shared secret Forgejo signs webhooks with. */
+  webhookSecret: string;
+  /** Base URL the code host uses to deliver webhooks to the API; empty disables webhooks. */
+  webhookBaseUrl: string;
+  /** GitHub App that acts for Dispatch when CODE_HOST=github. */
+  githubAppId: string;
+  /** The App's PEM private key, or the path of a file that holds it. */
+  githubAppPrivateKey: string;
+  githubAppPrivateKeyFile: string;
+  /** Organisation the App is installed on; project repositories are created there. */
+  githubOrg: string;
+  /** REST base URL; `https://<host>/api/v3` for GitHub Enterprise Server. */
+  githubApiUrl: string;
+  /** Ephemeral directory for per-activity clones; the platform's temp dir by default. */
+  scratchDir: string;
   sandboxRuntime: SandboxRuntimeMode;
   /** Directory holding the prebuilt unkernel guest image (see buildUnkernelImage); empty when none. */
   sandboxImageDir: string;
@@ -113,6 +138,15 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
   const rawSandbox = (env['SANDBOX_RUNTIME'] ?? 'unkernel').trim().toLowerCase();
   const sandboxRuntime: SandboxRuntimeMode = rawSandbox === 'node' ? 'node' : 'unkernel';
 
+  const forgejoUrl = (env['FORGEJO_URL'] ?? '').trim().replace(/\/+$/, '');
+  const rawCodeHost = (env['CODE_HOST'] ?? '').trim().toLowerCase();
+  const codeHost: CodeHostMode =
+    rawCodeHost === 'github' || rawCodeHost === 'forgejo' || rawCodeHost === 'none'
+      ? rawCodeHost
+      : forgejoUrl
+        ? 'forgejo'
+        : 'none';
+
   const port = parseIntClamped(env['PORT'], 3000, 1, 65535);
   const metricsPort = parseIntClamped(env['METRICS_PORT'], 0, 0, 65535);
   const appUrl = (env['APP_URL'] ?? `http://localhost:${port}`).trim().replace(/\/+$/, '');
@@ -132,6 +166,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     sessionSecret: (env['SESSION_SECRET'] ?? '').trim(),
     mcpCredentialKey: (env['MCP_CREDENTIAL_KEY'] ?? '').trim(),
     offlineMode: parseBool(env['OFFLINE_MODE'], false),
+    searchUrl: (env['SEARCH_URL'] ?? '').trim().replace(/\/+$/, ''),
     mcpAllowLocalUrls: parseBool(env['MCP_ALLOW_LOCAL_URLS'], false),
     llmProvider,
     localLlmBaseUrl: (env['LOCAL_LLM_BASE_URL'] ?? 'http://127.0.0.1:11434/v1').trim(),
@@ -148,12 +183,20 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     temporalTaskQueue: (env['TEMPORAL_TASK_QUEUE'] ?? 'dispatch-agents').trim() || 'dispatch-agents',
     temporalApiKey: (env['TEMPORAL_API_KEY'] ?? '').trim(),
     temporalTls: parseBool(env['TEMPORAL_TLS'], false),
-    objectStorageEndpoint: (env['OBJECT_STORAGE_ENDPOINT'] ?? '').trim(),
-    objectStorageRegion: (env['OBJECT_STORAGE_REGION'] ?? 'us-east-1').trim() || 'us-east-1',
-    objectStorageBucket: (env['OBJECT_STORAGE_BUCKET'] ?? '').trim(),
-    objectStorageAccessKeyId: (env['OBJECT_STORAGE_ACCESS_KEY_ID'] ?? '').trim(),
-    objectStorageSecretAccessKey: (env['OBJECT_STORAGE_SECRET_ACCESS_KEY'] ?? '').trim(),
-    objectStorageForcePathStyle: parseBool(env['OBJECT_STORAGE_FORCE_PATH_STYLE'], true),
+    codeHost,
+    forgejoUrl,
+    forgejoPublicUrl: (env['FORGEJO_PUBLIC_URL'] ?? '').trim().replace(/\/+$/, '') || forgejoUrl,
+    forgejoToken: (env['FORGEJO_TOKEN'] ?? '').trim(),
+    forgejoTokenFile: (env['FORGEJO_TOKEN_FILE'] ?? '').trim(),
+    forgejoOrg: (env['FORGEJO_ORG'] ?? 'dispatch').trim() || 'dispatch',
+    webhookSecret: (env['CODE_HOST_WEBHOOK_SECRET'] ?? '').trim(),
+    webhookBaseUrl: (env['CODE_HOST_WEBHOOK_BASE_URL'] ?? '').trim().replace(/\/+$/, ''),
+    githubAppId: (env['GITHUB_APP_ID'] ?? '').trim(),
+    githubAppPrivateKey: (env['GITHUB_APP_PRIVATE_KEY'] ?? '').replace(/\\n/g, '\n').trim(),
+    githubAppPrivateKeyFile: (env['GITHUB_APP_PRIVATE_KEY_FILE'] ?? '').trim(),
+    githubOrg: (env['GITHUB_ORG'] ?? '').trim(),
+    githubApiUrl: (env['GITHUB_API_URL'] ?? 'https://api.github.com').trim().replace(/\/+$/, ''),
+    scratchDir: (env['SCRATCH_DIR'] ?? '').trim() || os.tmpdir(),
     sandboxRuntime,
     sandboxImageDir: (env['SANDBOX_IMAGE_DIR'] ?? '').trim(),
     workerMaxConcurrentActivities: parseIntClamped(env['WORKER_MAX_CONCURRENT_ACTIVITIES'], 4, 1, 64),

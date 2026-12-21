@@ -1,10 +1,10 @@
 import {
   AppError,
-  generateNextTaskCode,
   type ActorId,
   type AgentOverrideDTO,
   type BoardTaskDTO,
   type McpConnectorDTO,
+  type ProjectDTO,
   type WorkspaceSettingsDTO,
 } from '@dispatch/contracts';
 import type { BoardSnapshot, ChiefMessageRow, DatabaseStore, TaskLogRow } from '@dispatch/db';
@@ -13,15 +13,16 @@ import {
   type BoardEventPayload,
   type CoordinationStore,
   type ServerConfig,
-  type WorkspaceObjectStore,
 } from '@dispatch/platform';
-import { normalizeMcpConnectors } from '@dispatch/runtime';
+import { normalizeMcpConnectors, type TemporalOrchestrator } from '@dispatch/runtime';
+import type { ProjectApiService } from './projectService.js';
 
 export interface BoardServiceDeps {
   config: ServerConfig;
   db: DatabaseStore | null;
   coord: CoordinationStore | null;
-  objectStore: WorkspaceObjectStore | null;
+  projectService: ProjectApiService;
+  temporal: TemporalOrchestrator | null;
 }
 
 const STARTER_TASKS: Array<Omit<BoardTaskDTO, 'id'>> = [
@@ -73,13 +74,15 @@ export class BoardService {
   private readonly config: ServerConfig;
   private readonly db: DatabaseStore | null;
   private readonly coord: CoordinationStore | null;
-  private readonly objectStore: WorkspaceObjectStore | null;
+  private readonly projectService: ProjectApiService;
+  private readonly temporal: TemporalOrchestrator | null;
 
   constructor(deps: BoardServiceDeps) {
     this.config = deps.config;
     this.db = deps.db;
     this.coord = deps.coord;
-    this.objectStore = deps.objectStore;
+    this.projectService = deps.projectService;
+    this.temporal = deps.temporal;
   }
 
   private assertDb(): DatabaseStore {
@@ -110,14 +113,30 @@ export class BoardService {
     }
   }
 
-  async getBoardSnapshot(ownerId: string): Promise<BoardSnapshot> {
+  async getBoardSnapshot(ownerId: string): Promise<BoardSnapshot & { projects: ProjectDTO[] }> {
     const db = this.assertDb();
-    return withSpan('board.get_snapshot', { 'dispatch.owner_id': ownerId }, () =>
-      db.getBoardSnapshot(ownerId),
-    );
+    return withSpan('board.get_snapshot', { 'dispatch.owner_id': ownerId }, async () => {
+      const [snapshot, records] = await Promise.all([
+        db.getBoardSnapshot(ownerId),
+        this.projectService.listRecords(ownerId),
+      ]);
+      const byId = new Map(records.map((p) => [p.id, p]));
+      const fallback = records.find((p) => p.isDefault);
+      return {
+        ...snapshot,
+        tasks: snapshot.tasks.map((t) => ({
+          ...t,
+          prUrl: this.projectService.pullRequestUrl(
+            (t.projectId ? byId.get(t.projectId) : undefined) ?? fallback,
+            t.prNumber,
+          ),
+        })),
+        projects: records.map((p) => this.projectService.toDTO(p)),
+      };
+    });
   }
 
-  async seedStarterBoard(ownerId: string): Promise<BoardSnapshot> {
+  async seedStarterBoard(ownerId: string): Promise<BoardSnapshot & { projects: ProjectDTO[] }> {
     const db = this.assertDb();
     return withSpan('board.seed', { 'dispatch.owner_id': ownerId }, async () => {
       const existing = await db.listTasks(ownerId);
@@ -135,7 +154,7 @@ export class BoardService {
         }
         await this.notifyBoard(ownerId, 'board_seeded');
       }
-      return db.getBoardSnapshot(ownerId);
+      return this.getBoardSnapshot(ownerId);
     });
   }
 
@@ -144,14 +163,13 @@ export class BoardService {
     body: Omit<BoardTaskDTO, 'id' | 'code'> & { code?: string },
   ): Promise<BoardTaskDTO> {
     const db = this.assertDb();
+    if (body.projectId && !(await db.getProject(ownerId, body.projectId))) {
+      throw new AppError(400, 'PROJECT_NOT_FOUND', 'That project does not exist.');
+    }
     const existing = await db.listTasks(ownerId);
-    const code = body.code?.trim() || generateNextTaskCode(existing);
     const order = body.order || existing.length + 1;
-    const created = await db.createTask(ownerId, {
-      ...body,
-      code,
-      order,
-    });
+    // The store issues the code: the one asked for when still free, else the next unused one.
+    const created = await db.createTask(ownerId, { ...body, code: body.code?.trim() ?? '', order });
     await this.notifyBoard(ownerId, 'task_created', created.id);
     return created;
   }
@@ -170,18 +188,67 @@ export class BoardService {
     return updated;
   }
 
-  async deleteTask(ownerId: string, taskId: string): Promise<void> {
+  /**
+   * Deletes a task. A task with work on the code host is discarded by its workflow, which closes
+   * the pull request and removes its branches before deleting the card.
+   */
+  async deleteTask(ownerId: string, taskId: string): Promise<{ pending: boolean }> {
     const db = this.assertDb();
+    const git = await db.getTaskGit(ownerId, taskId);
+    if (!git) throw new AppError(404, 'TASK_NOT_FOUND', 'Task not found.');
+    // A change that landed, changed nothing or was already discarded has nothing left open on the
+    // code host, so its card goes at once. Anything else is closed there first.
+    const settled = git.landState === 'landed' || git.landState === 'no_changes' || git.landState === 'discarded';
+    const hasHostWork = Boolean(git.prNumber || git.branchSha || git.wipSha || git.branch);
+    if (hasHostWork && !settled && this.temporal && this.projectService.enabled) {
+      await this.temporal.signalTask(ownerId, taskId, 'discardSignal', undefined);
+      return { pending: true };
+    }
+    if (this.temporal) {
+      await this.temporal.signalRunningTask(ownerId, taskId, 'stopTurnSignal', undefined).catch(() => false);
+    }
+    const tasks = await db.listTasks(ownerId);
+    const code = tasks.find((t) => t.id === taskId)?.code ?? 'The task it needed';
     const deleted = await db.deleteTask(ownerId, taskId);
-    if (!deleted) {
-      throw new AppError(404, 'TASK_NOT_FOUND', 'Task not found.');
-    }
-    // Post-commit cleanup side effects run strictly after PostgreSQL deletion succeeds
+    if (!deleted) throw new AppError(404, 'TASK_NOT_FOUND', 'Task not found.');
     await db.deleteCheckpoint(ownerId, `task:${taskId}`).catch(() => {});
-    if (this.objectStore) {
-      await this.objectStore.deleteTaskWorkspace(ownerId, taskId).catch(() => {});
-    }
     await this.notifyBoard(ownerId, 'task_deleted', taskId);
+    if (!settled) await this.strandDependents(ownerId, code, tasks.filter((t) => t.dependsOnTaskId === taskId));
+    return { pending: false };
+  }
+
+  /**
+   * Tasks waiting for a task that was deleted before its work was done have nothing to build on.
+   * Like a discard, they ask a person: Try again starts them from the project as it is.
+   */
+  private async strandDependents(ownerId: string, code: string, dependents: BoardTaskDTO[]): Promise<void> {
+    const db = this.assertDb();
+    const waiting = dependents.filter(
+      (t) => t.column === 'assigned' && (t.landState ?? 'open') === 'open' && !t.prNumber,
+    );
+    for (const task of waiting) {
+      const reason = `${code} was deleted before it was done, so this task has nothing to build on. Try again to start it from the project as it is, or discard it.`;
+      await db.updateTaskGit(ownerId, task.id, { landState: 'needs_person', needsPersonReason: reason });
+      await db.updateTask(ownerId, task.id, { liveStatus: 'Needs you' });
+      await db.appendTaskLog(ownerId, task.id, { actorId: 'elena', kind: 'status', title: 'Needs you', detail: reason });
+      await this.notifyBoard(ownerId, 'task_updated', task.id);
+    }
+  }
+
+  /** Deletes every card in the Done column. Returns how many went at once and how many are closing. */
+  async clearDone(ownerId: string): Promise<{ deleted: number; pending: number }> {
+    const db = this.assertDb();
+    const done = (await db.listTasks(ownerId)).filter((t) => t.column === 'done');
+    let pending = 0;
+    for (const task of done) {
+      const result = await this.deleteTask(ownerId, task.id).catch((err: unknown) => {
+        // Deleted meanwhile (by another tab, or its workflow): nothing left to do.
+        if (err instanceof AppError && err.statusCode === 404) return { pending: false };
+        throw err;
+      });
+      if (result.pending) pending++;
+    }
+    return { deleted: done.length - pending, pending };
   }
 
   async listTaskLogs(ownerId: string, taskId: string): Promise<TaskLogRow[]> {

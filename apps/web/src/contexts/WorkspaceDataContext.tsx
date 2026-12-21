@@ -15,6 +15,7 @@ import {
   deleteAgentOverride,
   deleteMcpConnector,
   deleteTask as deleteTaskApi,
+  clearDoneTasks as clearDoneTasksApi,
   fetchAuthMe,
   fetchBoardSnapshot,
   loginLocalAccount,
@@ -46,9 +47,20 @@ import {
   type McpAgentScopeMode,
   type McpConnectorDTO,
   type PriorityLevel,
+  type ProjectDTO,
   type WorkspaceSettingsDTO,
 } from '@dispatch/contracts';
 import { useToast } from './ToastContext';
+
+/** A change on the board, as the server announces it to every open tab. */
+export interface BoardEvent {
+  type: string;
+  taskId?: string;
+  actorId?: string;
+  runId?: string;
+}
+
+export type BoardEventListener = (event: BoardEvent) => void;
 
 interface WorkspaceDataContextValue {
   authReady: boolean;
@@ -66,6 +78,7 @@ interface WorkspaceDataContextValue {
   agentOverrides: Partial<Record<ActorId, AgentOverrideDTO>>;
   mcpConnectors: StoredMcpConnector[];
   mcpConnectorDTOs: McpConnectorDTO[];
+  projects: ProjectDTO[];
   loadingBoard: boolean;
   seeding: boolean;
   taskLogRefreshMap: Record<string, number>;
@@ -75,6 +88,8 @@ interface WorkspaceDataContextValue {
   mcpConnectorsRef: MutableRefObject<McpConnectorDTO[]>;
   bumpTaskLogRefresh: (taskId: string) => void;
   refreshBoard: () => Promise<void>;
+  /** Board events as they arrive; `stream_open` follows each (re)connection. */
+  subscribeBoardEvents: (listener: BoardEventListener) => () => void;
   refreshAuth: () => Promise<boolean>;
   loginLocal: (email: string, password: string) => Promise<boolean>;
   registerLocal: (email: string, displayName: string, password: string) => Promise<boolean>;
@@ -83,6 +98,7 @@ interface WorkspaceDataContextValue {
     title: string;
     description: string;
     priority: PriorityLevel;
+    projectId?: string;
   }) => Promise<void>;
   loadSampleBoard: () => Promise<void>;
   moveTask: (taskId: string, targetColumn: ColumnId) => Promise<void>;
@@ -129,6 +145,23 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
   });
   const [agentOverrides, setAgentOverrides] = useState<Partial<Record<ActorId, AgentOverrideDTO>>>({});
   const [mcpConnectors, setMcpConnectors] = useState<StoredMcpConnector[]>([]);
+  const [projects, setProjects] = useState<ProjectDTO[]>([]);
+  const boardListenersRef = useRef<Set<BoardEventListener>>(new Set());
+  const subscribeBoardEvents = useCallback((listener: BoardEventListener) => {
+    boardListenersRef.current.add(listener);
+    return () => {
+      boardListenersRef.current.delete(listener);
+    };
+  }, []);
+  const emitBoardEvent = useCallback((event: BoardEvent) => {
+    for (const listener of boardListenersRef.current) {
+      try {
+        listener(event);
+      } catch (err) {
+        console.error('Board event listener failed:', err);
+      }
+    }
+  }, []);
   const [tasks, setTasks] = useState<StoredTask[]>([]);
   const [messages, setMessages] = useState<StoredMessage[]>([]);
   const [loadingBoard, setLoadingBoard] = useState(true);
@@ -178,6 +211,7 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
     });
     setAgentOverrides({});
     setMcpConnectors([]);
+    setProjects([]);
     setTasks([]);
     setMessages([]);
     setLoadingBoard(false);
@@ -228,6 +262,7 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       setWorkspaceSettings(snap.settings);
       setAgentOverrides(snap.agentOverrides);
       setMcpConnectors(snap.mcpConnectors);
+      setProjects(snap.projects);
       setProfile((prev) => ({
         ownerId: uid,
         displayName: prev?.displayName || user?.displayName || 'Workspace Owner',
@@ -251,13 +286,15 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
     let source: EventSource | null = null;
     try {
       source = new EventSource('/api/board/events', { withCredentials: true });
+      source.onopen = () => emitBoardEvent({ type: 'stream_open' });
       source.onmessage = (ev) => {
         try {
           const parsed = JSON.parse(ev.data) as {
             type?: string;
-            event?: { type?: string; taskId?: string };
+            event?: BoardEvent;
           };
           if (parsed.type === 'board_event') {
+            if (parsed.event?.type) emitBoardEvent(parsed.event);
             const taskId = parsed.event?.taskId;
             if (parsed.event?.type === 'task_log_added' && taskId) {
               bumpTaskLogRefresh(taskId);
@@ -285,7 +322,7 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       }
       source?.close();
     };
-  }, [authReady, uid, refreshBoard, bumpTaskLogRefresh]);
+  }, [authReady, uid, refreshBoard, bumpTaskLogRefresh, emitBoardEvent]);
 
   const loginLocal = useCallback(async (email: string, password: string) => {
     setSigningIn(true);
@@ -345,9 +382,10 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
   }, [clearWorkspaceState]);
 
   const addBacklogTask = useCallback(
-    async (data: { title: string; description: string; priority: PriorityLevel }) => {
+    async (data: { title: string; description: string; priority: PriorityLevel; projectId?: string }) => {
       if (!uid) return;
       await createTask(uid, {
+        projectId: data.projectId,
         code: generateNextTaskCode(tasksRef.current),
         title: data.title,
         description: data.description,
@@ -433,9 +471,13 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
     async (taskId: string) => {
       if (!uid) return;
       try {
-        await deleteTaskApi(uid, taskId);
-        setTasks((prev) => prev.filter((t) => t.id !== taskId));
-        pushToast('success', 'Card deleted.');
+        const { pending } = await deleteTaskApi(uid, taskId);
+        if (pending) {
+          pushToast('info', 'Closing its change on the code host. The card disappears when that is done.');
+        } else {
+          setTasks((prev) => prev.filter((t) => t.id !== taskId));
+          pushToast('success', 'Card deleted.');
+        }
       } catch (err) {
         pushToast('error', err instanceof Error ? err.message : 'Could not delete card.');
         throw err;
@@ -446,12 +488,22 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
 
   const clearDoneTasks = useCallback(async () => {
     if (!uid) return;
-    const doneTasks = tasksRef.current.filter((t) => t.column === 'done');
-    for (const doneTask of doneTasks) {
-      await deleteTaskApi(uid, doneTask.id);
+    try {
+      const { deleted, pending } = await clearDoneTasksApi();
+      setTasks((prev) => (pending === 0 ? prev.filter((t) => t.column !== 'done') : prev));
+      await refreshBoard();
+      const cards = (n: number) => `${n} ${n === 1 ? 'card' : 'cards'}`;
+      pushToast(
+        'success',
+        pending > 0
+          ? `Cleared ${cards(deleted)}. ${cards(pending)} with open changes will go once those are closed.`
+          : `Cleared ${cards(deleted)} from Done.`,
+      );
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Could not clear the Done column.');
+      throw err;
     }
-    await refreshBoard();
-  }, [uid, refreshBoard]);
+  }, [uid, refreshBoard, pushToast]);
 
   const saveSettings = useCallback(
     async (nextDisplayName: string, nextSettings: WorkspaceSettingsDTO) => {
@@ -575,6 +627,7 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       agentOverrides,
       mcpConnectors,
       mcpConnectorDTOs,
+      projects,
       loadingBoard,
       seeding,
       taskLogRefreshMap,
@@ -584,6 +637,7 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       mcpConnectorsRef,
       bumpTaskLogRefresh,
       refreshBoard,
+      subscribeBoardEvents,
       refreshAuth,
       loginLocal,
       registerLocal,
@@ -620,11 +674,13 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       agentOverrides,
       mcpConnectors,
       mcpConnectorDTOs,
+      projects,
       loadingBoard,
       seeding,
       taskLogRefreshMap,
       bumpTaskLogRefresh,
       refreshBoard,
+      subscribeBoardEvents,
       refreshAuth,
       loginLocal,
       registerLocal,

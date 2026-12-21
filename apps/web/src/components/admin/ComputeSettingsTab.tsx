@@ -33,7 +33,7 @@ export function ComputeSettingsTab({
             Compute & 12-factor runtime
           </h3>
           <p className="mt-1 text-[13px] text-[#6B7280]">
-            Live server diagnostics for your local PostgreSQL, Redis, Temporal, MinIO/S3, and sandbox stack.
+            Live server diagnostics for PostgreSQL, Redis, Temporal, the code host, and the sandbox.
           </p>
         </div>
         <button
@@ -90,7 +90,13 @@ export function ComputeSettingsTab({
             <span className="font-mono text-[#111318]">libfx · {runtimeStatus.libfxBackend}</span> ·
             LLM provider:{' '}
             <span className="font-mono text-[#111318]">{runtimeStatus.llmProvider}</span> · Role:{' '}
-            <span className="font-mono text-[#111318]">{runtimeStatus.role}</span> · Offline mode:{' '}
+            <span className="font-mono text-[#111318]">{runtimeStatus.role}</span> · Code host:{' '}
+            <span className="font-mono text-[#111318]">
+              {runtimeStatus.codeHost
+                ? `${runtimeStatus.codeHost} · ${runtimeStatus.backingServices.codeHost ? 'reachable' : 'unreachable'}`
+                : 'none (work stays on the worker)'}
+            </span>{' '}
+            · Offline mode:{' '}
             <span className="font-mono text-[#111318]">
               {runtimeStatus.offlineMode ? 'enabled' : 'disabled'}
             </span>
@@ -108,22 +114,20 @@ export function ComputeSettingsTab({
                 </div>
               </div>
               <div>
-                <div className="text-[#6B7280]">Max workspace size</div>
+                <div className="text-[#6B7280]">Default command timeout</div>
                 <div className="font-mono font-medium text-[#111318] tabular-nums mt-0.5">
-                  {formatBytes(runtimeStatus.computeSandbox.maxTotalBytes)}
+                  {runtimeStatus.computeSandbox.defaultTimeoutMs / 1000}s
                 </div>
               </div>
               <div>
-                <div className="text-[#6B7280]">Max files / card</div>
+                <div className="text-[#6B7280]">Longest command</div>
                 <div className="font-mono font-medium text-[#111318] tabular-nums mt-0.5">
-                  {runtimeStatus.computeSandbox.maxFiles}
+                  {runtimeStatus.computeSandbox.maxTimeoutMs / 1000}s
                 </div>
               </div>
               <div>
-                <div className="text-[#6B7280]">Command timeout</div>
-                <div className="font-mono font-medium text-[#111318] tabular-nums mt-0.5">
-                  {runtimeStatus.computeSandbox.maxTimeoutMs / 1000}s max
-                </div>
+                <div className="text-[#6B7280]">Change limits</div>
+                <div className="font-medium text-[#111318] mt-0.5">Per project</div>
               </div>
             </div>
           </div>
@@ -133,8 +137,8 @@ export function ComputeSettingsTab({
               Allowed sandbox commands
             </h4>
             <p className="text-[12.5px] text-[#6B7280] mb-3">
-              Executed inside ephemeral per-task sandboxes synced to S3/MinIO with scrubbed
-              environment variables.
+              Run inside a throwaway sandbox over the task's project checkout, with scrubbed
+              environment variables. Every change is saved to the project's git history.
             </p>
             <p className="font-mono text-[12px] leading-relaxed text-[#374151]">
               {runtimeStatus.computeSandbox.allowedCommands.join(' · ')}

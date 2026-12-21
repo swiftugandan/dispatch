@@ -6,9 +6,8 @@ import {
   renderRuntimeConfigScript,
   type CoordinationStore,
   type ServerConfig,
-  type WorkspaceObjectStore,
 } from '@dispatch/platform';
-import type { TemporalOrchestrator } from '@dispatch/runtime';
+import type { ProjectService, TemporalOrchestrator } from '@dispatch/runtime';
 import type { AuthenticatedUser } from '../auth/localAuth.js';
 
 export interface AdminServiceDeps {
@@ -16,7 +15,7 @@ export interface AdminServiceDeps {
   db: DatabaseStore | null;
   coord: CoordinationStore | null;
   temporal: TemporalOrchestrator | null;
-  objectStore: WorkspaceObjectStore | null;
+  projects: ProjectService | null;
   isDraining: () => boolean;
   bootTimeMs: number;
   getBackendInfoFn?: typeof getBackendInfo;
@@ -55,22 +54,21 @@ export class AdminService {
             database: false,
             coordination: false,
             temporal: false,
-            objectStorage: false,
+            codeHost: false,
           },
         },
       };
     }
 
-    const [database, coordination, temporal, objectStorage] = await Promise.all([
+    const [database, coordination, temporal, codeHost] = await Promise.all([
       this.deps.db ? this.deps.db.ping().catch(() => false) : Promise.resolve(false),
       this.deps.coord ? this.deps.coord.ping().catch(() => false) : Promise.resolve(false),
       this.deps.temporal ? this.deps.temporal.ping().catch(() => false) : Promise.resolve(false),
-      this.deps.objectStore
-        ? this.deps.objectStore.ping().catch(() => false)
-        : Promise.resolve(false),
+      this.pingCodeHost(),
     ]);
 
-    const ready = database && coordination && temporal && objectStorage;
+    // A code host is optional; when one is configured it must answer.
+    const ready = database && coordination && temporal && codeHost !== false;
     return {
       statusCode: ready ? 200 : 503,
       body: {
@@ -81,23 +79,26 @@ export class AdminService {
           database,
           coordination,
           temporal,
-          objectStorage,
+          codeHost,
         },
       },
     };
   }
 
+  private async pingCodeHost(): Promise<boolean | null> {
+    if (!this.deps.projects) return null;
+    return this.deps.projects.codeHost.ping().catch(() => false);
+  }
+
   async getAdminStatus(user: AuthenticatedUser) {
     const activePrefix = `dispatch:active:${user.uid}:`;
-    const [backend, database, coordination, temporal, objectStorage, activeKeys] =
+    const [backend, database, coordination, temporal, codeHost, activeKeys] =
       await Promise.all([
         this.readBackendInfo(),
         this.deps.db ? this.deps.db.ping().catch(() => false) : Promise.resolve(false),
         this.deps.coord ? this.deps.coord.ping().catch(() => false) : Promise.resolve(false),
         this.deps.temporal ? this.deps.temporal.ping().catch(() => false) : Promise.resolve(false),
-        this.deps.objectStore
-          ? this.deps.objectStore.ping().catch(() => false)
-          : Promise.resolve(false),
+        this.pingCodeHost(),
         this.deps.coord ? this.deps.coord.listKeys(activePrefix).catch(() => []) : Promise.resolve([]),
       ]);
 
@@ -121,8 +122,6 @@ export class AdminService {
         enabled: true,
         runtime: this.deps.config.sandboxRuntime,
         maxFileWriteBytes: WORKSPACE_LIMITS.maxFileWriteBytes,
-        maxTotalBytes: WORKSPACE_LIMITS.maxTotalBytes,
-        maxFiles: WORKSPACE_LIMITS.maxFiles,
         defaultTimeoutMs: WORKSPACE_LIMITS.defaultTimeoutMs,
         maxTimeoutMs: WORKSPACE_LIMITS.maxTimeoutMs,
         allowedCommands: ALLOWED_COMMAND_LIST,
@@ -131,8 +130,9 @@ export class AdminService {
         database,
         coordination,
         temporal,
-        objectStorage,
+        codeHost,
       },
+      codeHost: this.deps.projects ? this.deps.projects.codeHost.kind : null,
       activeWorkerCount: activeWorkerTaskIds.length,
       activeWorkerTaskIds,
     };

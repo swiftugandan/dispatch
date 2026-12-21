@@ -7,18 +7,18 @@ import { createApp } from '@dispatch/api';
 import { createDrizzleDatabase, type DatabaseStore } from '@dispatch/db';
 import {
   createCoordinationStore,
-  createWorkspaceObjectStore,
   initTelemetry,
   loadServerConfig,
   logger,
   startInternalMetricsServer,
   type CoordinationStore,
-  type WorkspaceObjectStore,
 } from '@dispatch/platform';
 import {
   PostgresMcpVaultStore,
+  ProjectService,
   TemporalClientOrchestrator,
   closeLocalLlmProxy,
+  createCodeHost,
   createSandboxExecutor,
   type TemporalOrchestrator,
 } from '@dispatch/runtime';
@@ -85,16 +85,14 @@ async function bootstrap() {
     });
   }
 
-  // 4. Initialize S3-compatible object storage (MinIO / S3 / GCS HMAC / R2)
-  const objectStore: WorkspaceObjectStore | null = createWorkspaceObjectStore(config);
-  if (objectStore) {
-    log.info('object_storage_initialized', {
-      bucket: config.objectStorageBucket,
-      endpoint: config.objectStorageEndpoint || 'aws-default',
-    });
+  // 4. Initialize the code host that holds project repositories (Forgejo by default)
+  const codeHost = createCodeHost(config);
+  const projects = db && codeHost ? new ProjectService(db, codeHost, config) : null;
+  if (codeHost) {
+    log.info('code_host_initialized', { kind: codeHost.kind });
   } else {
-    log.warn('object_storage_not_configured', {
-      hint: 'Set OBJECT_STORAGE_BUCKET and credentials (e.g. local MinIO) for task file artifacts.',
+    log.warn('code_host_not_configured', {
+      hint: 'Set FORGEJO_URL and FORGEJO_TOKEN (or run docker compose) so agents work in shared project repositories.',
     });
   }
 
@@ -126,8 +124,8 @@ async function bootstrap() {
   let runningWorker: RunningTemporalWorker | null = null;
   const shouldRunWorker = config.role === 'worker' || config.role === 'all';
   if (shouldRunWorker) {
-    if (config.temporalAddress && db && coord && vault && objectStore) {
-      const sandbox = createSandboxExecutor(config.sandboxRuntime, objectStore);
+    if (config.temporalAddress && db && coord && vault && temporal) {
+      const sandbox = createSandboxExecutor(config.sandboxRuntime, { imageDir: config.sandboxImageDir });
       try {
         runningWorker = await startTemporalWorker({
           config,
@@ -135,6 +133,8 @@ async function bootstrap() {
           coord,
           vault,
           sandbox,
+          projects,
+          temporal,
         });
       } catch (err) {
         log.error('temporal_worker_start_failed', { error: err });
@@ -144,7 +144,7 @@ async function bootstrap() {
       }
     } else if (config.role === 'worker') {
       throw new Error(
-        'DISPATCH_ROLE=worker requires DATABASE_URL, REDIS_URL, TEMPORAL_ADDRESS, and OBJECT_STORAGE_* environment variables.',
+        'DISPATCH_ROLE=worker requires DATABASE_URL, REDIS_URL and TEMPORAL_ADDRESS.',
       );
     }
   }
@@ -180,7 +180,7 @@ async function bootstrap() {
       coord,
       vault,
       temporal,
-      objectStore,
+      projects,
     });
     markDraining = created.markDraining;
     const { app } = created;

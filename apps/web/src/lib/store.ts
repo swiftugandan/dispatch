@@ -9,6 +9,7 @@ import {
   type McpAgentScopeMode,
   type McpConnectorDTO,
   type PriorityLevel,
+  type ProjectDTO,
   type WorkspaceSettingsDTO,
 } from '@dispatch/contracts';
 
@@ -108,6 +109,7 @@ export interface BoardSnapshotResponse {
   settings: WorkspaceSettingsDTO;
   agentOverrides: Partial<Record<ActorId, AgentOverrideDTO>>;
   mcpConnectors: StoredMcpConnector[];
+  projects: ProjectDTO[];
 }
 
 interface RawServerTask extends BoardTaskDTO {
@@ -141,12 +143,13 @@ interface RawServerSnapshot {
   settings?: WorkspaceSettingsDTO;
   agentOverrides?: Partial<Record<ActorId, AgentOverrideDTO>>;
   mcpConnectors?: McpConnectorDTO[];
+  projects?: ProjectDTO[];
   error?: string;
   code?: string;
   details?: unknown;
 }
 
-async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+export async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
     ...init,
@@ -176,6 +179,17 @@ function hydrateTask(ownerId: string, raw: RawServerTask): StoredTask {
     chiefNotes: raw.chiefNotes,
     revisionCount: raw.revisionCount ?? 0,
     order: raw.order ?? 0,
+    projectId: raw.projectId ?? null,
+    dependsOnTaskId: raw.dependsOnTaskId ?? null,
+    parentTaskId: raw.parentTaskId ?? null,
+    landState: raw.landState ?? 'open',
+    prNumber: raw.prNumber ?? null,
+    prUrl: raw.prUrl ?? null,
+    changeSummary: raw.changeSummary ?? '',
+    checks: raw.checks ?? null,
+    needsPersonReason: raw.needsPersonReason ?? '',
+    touchedPaths: raw.touchedPaths ?? [],
+    savedAt: raw.savedAt ?? null,
     ownerId: raw.ownerId || ownerId,
     createdAt: raw.createdAt ?? null,
     updatedAt: raw.updatedAt ?? null,
@@ -216,6 +230,7 @@ function hydrateSnapshot(ownerId: string, raw: RawServerSnapshot): BoardSnapshot
     mcpConnectors: (raw.mcpConnectors ?? [])
       .map((c) => hydrateConnector(ownerId, c))
       .sort((a, b) => a.name.localeCompare(b.name)),
+    projects: raw.projects ?? [],
   };
 }
 
@@ -278,6 +293,7 @@ export async function createTask(
     chiefNotes?: string;
     liveStatus?: string;
     order: number;
+    projectId?: string;
   },
 ): Promise<string> {
   const res = await apiJson<{ ok: boolean; task: RawServerTask }>('/api/tasks', {
@@ -294,6 +310,7 @@ export async function createTask(
       deliverable: '',
       revisionCount: 0,
       order: clampOrder(input.order),
+      ...(input.projectId ? { projectId: input.projectId } : {}),
     }),
   });
   return res.task.id;
@@ -377,10 +394,23 @@ export async function updateTaskDetails(
   });
 }
 
-export async function deleteTask(_ownerId: string, taskId: string): Promise<void> {
-  await apiJson<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(taskId)}`, {
+/**
+ * Deletes a card. A card with work on the code host is closed there first, so the server
+ * answers `pending` and removes the card once its branch is gone.
+ */
+export async function deleteTask(_ownerId: string, taskId: string): Promise<{ pending: boolean }> {
+  const res = await apiJson<{ ok: boolean; pending?: boolean }>(`/api/tasks/${encodeURIComponent(taskId)}`, {
     method: 'DELETE',
   });
+  return { pending: Boolean(res.pending) };
+}
+
+/** Deletes every card in the Done column on the server, in one request. */
+export async function clearDoneTasks(): Promise<{ deleted: number; pending: number }> {
+  const res = await apiJson<{ ok: boolean; deleted: number; pending: number }>('/api/tasks?column=done', {
+    method: 'DELETE',
+  });
+  return { deleted: res.deleted, pending: res.pending };
 }
 
 // --- Task Logs ---

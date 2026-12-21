@@ -63,6 +63,9 @@ export async function startTemporalWorker(
     ...workflowOption,
     activities,
     maxConcurrentActivityTaskExecutions: config.workerMaxConcurrentActivities,
+    // On SIGTERM running steps are cancelled and get this long to save their progress to the
+    // project before the process exits; another worker then continues from that save.
+    shutdownGraceTime: '8s',
   });
 
   const runPromise = worker.run().catch((err) => {
@@ -75,6 +78,7 @@ export async function startTemporalWorker(
     taskQueue: config.temporalTaskQueue,
     maxConcurrentActivities: config.workerMaxConcurrentActivities,
     sandboxRuntime: config.sandboxRuntime,
+    codeHost: deps.projects ? deps.projects.codeHost.kind : 'none',
     workflowBundleMode: usePrebundled ? 'prebundled' : 'runtime_dev',
   });
 

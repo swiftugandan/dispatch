@@ -1,4 +1,5 @@
 import {
+  boolean,
   customType,
   doublePrecision,
   index,
@@ -8,9 +9,13 @@ import {
   primaryKey,
   text,
   timestamp,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 import type {
   AgentOverrideDTO,
+  ProjectLimitsDTO,
+  TaskCheckSummaryDTO,
   McpConnectorDTO,
   WorkspaceSettingsDTO,
 } from '@dispatch/contracts';
@@ -76,6 +81,45 @@ export const agentOverrides = pgTable(
   (table) => [primaryKey({ columns: [table.ownerId, table.actorId] })],
 );
 
+/**
+ * A project is a git repository on a code host. Tasks work on branches of it and land through
+ * pull requests. Every owner has one default project.
+ */
+export const projects = pgTable(
+  'projects',
+  {
+    id: text('id').primaryKey(),
+    ownerId: text('owner_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    kind: text('kind').notNull().default('general'),
+    host: text('host').notNull(),
+    repo: text('repo').notNull(),
+    defaultBranch: text('default_branch').notNull().default('main'),
+    landMode: text('land_mode').notNull().default('on_ready'),
+    requiredChecks: jsonb('required_checks').$type<string[]>().notNull().default([]),
+    limitsJson: jsonb('limits_json').$type<ProjectLimitsDTO>().notNull(),
+    isDefault: boolean('is_default').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_projects_owner').on(table.ownerId),
+    // At most one default project per owner, so concurrent first page loads cannot create two.
+    uniqueIndex('uq_projects_owner_default').on(table.ownerId).where(sql`${table.isDefault}`),
+  ],
+);
+
+/**
+ * The highest task number ever issued per owner. Codes name branches and pull requests, so a
+ * deleted task's code is never issued again.
+ */
+export const taskCounters = pgTable('task_counters', {
+  ownerId: text('owner_id').primaryKey(),
+  lastNumber: integer('last_number').notNull().default(0),
+});
+
 export const tasks = pgTable(
   'tasks',
   {
@@ -94,10 +138,32 @@ export const tasks = pgTable(
     chiefNotes: text('chief_notes').notNull().default(''),
     revisionCount: integer('revision_count').notNull().default(0),
     sortOrder: doublePrecision('sort_order').notNull().default(0),
+    // Git workspace and landing state. See docs/design/shared-project-workspaces.md.
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    /** A task this one builds on: it branches from that task's branch until that task lands. */
+    dependsOnTaskId: text('depends_on_task_id'),
+    /** The plan card this task is a step of. */
+    parentTaskId: text('parent_task_id'),
+    branch: text('branch'),
+    prNumber: integer('pr_number'),
+    baseSha: text('base_sha'),
+    branchSha: text('branch_sha'),
+    wipSha: text('wip_sha'),
+    /** When the running attempt last saved its work to its checkpoint ref. */
+    savedAt: timestamp('saved_at', { withTimezone: true }),
+    activeAttempt: text('active_attempt'),
+    landState: text('land_state').notNull().default('open'),
+    touchedPaths: jsonb('touched_paths').$type<string[]>().notNull().default([]),
+    changeSummary: text('change_summary').notNull().default(''),
+    mergeCommitSha: text('merge_commit_sha'),
+    checkSummary: jsonb('check_summary').$type<TaskCheckSummaryDTO | null>(),
+    seenCommentIds: jsonb('seen_comment_ids').$type<number[]>().notNull().default([]),
+    needsPersonReason: text('needs_person_reason').notNull().default(''),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
+    index('idx_tasks_project').on(table.projectId),
     index('idx_tasks_owner_order').on(table.ownerId, table.sortOrder),
     index('idx_tasks_owner_updated').on(table.ownerId, table.updatedAt),
   ],
@@ -189,6 +255,7 @@ export const schema = {
   sessions,
   workspaceSettings,
   agentOverrides,
+  projects,
   tasks,
   taskLogs,
   chiefMessages,

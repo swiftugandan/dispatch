@@ -29,42 +29,93 @@ services:
       timeout: 3s
       retries: 10
 
-  minio:
-    image: chainguard/minio:latest
+  # Private web search for agents (SearXNG). Only the API and worker call it, on the compose
+  # network; it queries public search engines on their behalf.
+  searxng:
+    image: searxng/searxng:2026.12.20-7338ddb46
     restart: unless-stopped
-    command: ["server", "/data", "--console-address", ":9001"]
+    # Trusts EXTRA_CA_CERTS_FILE too, for networks that inspect TLS (see docs/troubleshooting.md).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - cat /etc/ssl/certs/ca-certificates.crt /etc/dispatch/extra-ca.pem > /tmp/ca-bundle.pem && SSL_CERT_FILE=/tmp/ca-bundle.pem exec /usr/local/searxng/entrypoint.sh
     environment:
-      MINIO_ROOT_USER: ${OBJECT_STORAGE_ACCESS_KEY_ID:-dispatch_minio}
-      MINIO_ROOT_PASSWORD: ${OBJECT_STORAGE_SECRET_ACCESS_KEY:-dispatch_minio_secret}
-    ports:
-      - "127.0.0.1:9000:9000"
-      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-change-me-local-search-secret}
     volumes:
-      - minio_data:/data
+      - ./docker/searxng/settings.yml:/etc/searxng/settings.yml:ro
+      - ${EXTRA_CA_CERTS_FILE:-./docker/no-extra-ca.pem}:/etc/dispatch/extra-ca.pem:ro
     healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "if command -v curl >/dev/null 2>&1; then curl -sf http://127.0.0.1:9000/minio/health/live; elif command -v wget >/dev/null 2>&1; then wget -qO- http://127.0.0.1:9000/minio/health/live >/dev/null; else exec 3<>/dev/tcp/127.0.0.1/9000; fi",
-        ]
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # Code host for project repositories. Agents push task branches here and changes land
+  # through pull requests. Web UI on http://localhost:3100 (user dispatch-admin).
+  forgejo:
+    image: code.forgejo.org/forgejo/forgejo:13
+    restart: unless-stopped
+    environment:
+      USER_UID: "1000"
+      USER_GID: "1000"
+      FORGEJO__database__DB_TYPE: sqlite3
+      FORGEJO__server__ROOT_URL: ${FORGEJO_PUBLIC_URL:-http://localhost:3100}/
+      FORGEJO__server__DOMAIN: localhost
+      FORGEJO__server__HTTP_PORT: "3000"
+      FORGEJO__server__DISABLE_SSH: "true"
+      FORGEJO__security__INSTALL_LOCK: "true"
+      FORGEJO__service__DISABLE_REGISTRATION: "true"
+      # Projects are private: send signed-out visitors to the login page rather than a 404.
+      FORGEJO__service__REQUIRE_SIGNIN_VIEW: "true"
+      FORGEJO__repository__DEFAULT_BRANCH: main
+      FORGEJO__webhook__ALLOWED_HOST_LIST: private,loopback
+      FORGEJO__actions__ENABLED: "true"
+      FORGEJO__log__LEVEL: Warn
+    ports:
+      - "127.0.0.1:${FORGEJO_PORT:-3100}:3000"
+    volumes:
+      - forgejo_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:3000/api/healthz"]
       interval: 5s
       timeout: 3s
-      retries: 12
+      retries: 24
 
-  minio-init:
-    image: chainguard/minio-client:latest
+  # One-shot, idempotent: creates the admin and bot users, the "dispatch" organization, and the
+  # bot's API token, which it writes to a volume the API and worker read (FORGEJO_TOKEN_FILE).
+  forgejo-init:
+    image: code.forgejo.org/forgejo/forgejo:13
+    restart: "no"
     depends_on:
-      minio:
+      forgejo:
         condition: service_healthy
-    entrypoint: ["bash", "-c"]
-    command:
-      - >
-        mc alias set local http://minio:9000 "$${OBJECT_STORAGE_ACCESS_KEY_ID}" "$${OBJECT_STORAGE_SECRET_ACCESS_KEY}" &&
-        mc mb --ignore-existing "local/$${OBJECT_STORAGE_BUCKET}"
+    entrypoint: ["/bin/sh", "/init/forgejo-init.sh"]
     environment:
-      OBJECT_STORAGE_ACCESS_KEY_ID: ${OBJECT_STORAGE_ACCESS_KEY_ID:-dispatch_minio}
-      OBJECT_STORAGE_SECRET_ACCESS_KEY: ${OBJECT_STORAGE_SECRET_ACCESS_KEY:-dispatch_minio_secret}
-      OBJECT_STORAGE_BUCKET: ${OBJECT_STORAGE_BUCKET:-dispatch-workspaces}
+      FORGEJO_URL: http://forgejo:3000
+      FORGEJO_ADMIN_PASSWORD: ${FORGEJO_ADMIN_PASSWORD:-dispatch-admin-local}
+      FORGEJO_BOT_PASSWORD: ${FORGEJO_BOT_PASSWORD:-dispatch-bot-local-password}
+      FORGEJO_ORG: ${FORGEJO_ORG:-dispatch}
+    volumes:
+      - forgejo_data:/data
+      - forgejo_secrets:/secrets
+      - ./docker/forgejo-init.sh:/init/forgejo-init.sh:ro
+
+  # Optional CI runner for project checks (enable with: docker compose --profile ci up)
+  forgejo-runner:
+    image: code.forgejo.org/forgejo/runner:11
+    profiles: ["ci"]
+    restart: unless-stopped
+    user: "1000:1000"
+    depends_on:
+      forgejo-init:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/sh", "/init/forgejo-runner.sh"]
+    environment:
+      FORGEJO_URL: http://forgejo:3000
+    volumes:
+      - forgejo_runner_data:/data
+      - forgejo_secrets:/secrets:ro
+      - ./docker/forgejo-runner.sh:/init/forgejo-runner.sh:ro
 
   temporal:
     image: temporalio/auto-setup:1.26.2
@@ -162,12 +213,15 @@ services:
     pids_limit: 256
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=256m
+    volumes:
+      - forgejo_secrets:/run/dispatch:ro
+      - ${EXTRA_CA_CERTS_FILE:-./docker/no-extra-ca.pem}:/etc/dispatch/extra-ca.pem:ro
     depends_on:
       dispatch-migrate:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
-      minio-init:
+      forgejo-init:
         condition: service_completed_successfully
       temporal:
         condition: service_started
@@ -195,12 +249,13 @@ services:
       MCP_CREDENTIAL_KEY: ${MCP_CREDENTIAL_KEY:-change-me-local-vault-secret-32-chars-min}
       DATABASE_URL: postgres://${POSTGRES_USER:-dispatch}:${POSTGRES_PASSWORD:-dispatch_local_dev}@postgres:5432/${POSTGRES_DB:-dispatch}
       REDIS_URL: redis://redis:6379
-      OBJECT_STORAGE_ENDPOINT: http://minio:9000
-      OBJECT_STORAGE_REGION: ${OBJECT_STORAGE_REGION:-us-east-1}
-      OBJECT_STORAGE_BUCKET: ${OBJECT_STORAGE_BUCKET:-dispatch-workspaces}
-      OBJECT_STORAGE_ACCESS_KEY_ID: ${OBJECT_STORAGE_ACCESS_KEY_ID:-dispatch_minio}
-      OBJECT_STORAGE_SECRET_ACCESS_KEY: ${OBJECT_STORAGE_SECRET_ACCESS_KEY:-dispatch_minio_secret}
-      OBJECT_STORAGE_FORCE_PATH_STYLE: "true"
+      CODE_HOST: forgejo
+      FORGEJO_URL: http://forgejo:3000
+      FORGEJO_PUBLIC_URL: ${FORGEJO_PUBLIC_URL:-http://localhost:3100}
+      FORGEJO_TOKEN_FILE: /run/dispatch/forgejo-token
+      FORGEJO_ORG: ${FORGEJO_ORG:-dispatch}
+      CODE_HOST_WEBHOOK_BASE_URL: http://dispatch-api:3000
+      CODE_HOST_WEBHOOK_SECRET: ${CODE_HOST_WEBHOOK_SECRET:-change-me-local-webhook-secret}
       TEMPORAL_ADDRESS: temporal:7233
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
       TEMPORAL_TASK_QUEUE: ${TEMPORAL_TASK_QUEUE:-dispatch-agents}
@@ -211,7 +266,9 @@ services:
       DEFAULT_WORKER_MODEL: ${DEFAULT_WORKER_MODEL:-qwen2.5-coder:14b}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-unkernel}
-      OFFLINE_MODE: ${OFFLINE_MODE:-true}
+      OFFLINE_MODE: ${OFFLINE_MODE:-false}
+      SEARCH_URL: ${SEARCH_URL:-http://searxng:8080}
+      NODE_EXTRA_CA_CERTS: /etc/dispatch/extra-ca.pem
       MCP_ALLOW_LOCAL_URLS: ${MCP_ALLOW_LOCAL_URLS:-false}
       LOG_LEVEL: ${LOG_LEVEL:-info}
 
@@ -233,13 +290,17 @@ services:
     mem_limit: 3072m  # four concurrent unkernel VMs at 512 MiB each, plus the worker process
     mem_reservation: 512m
     tmpfs:
-      - /tmp:rw,nosuid,size=768m
+      # Agent checkouts live here for the length of one step (SCRATCH_DIR).
+      - /tmp:rw,nosuid,size=1024m
+    volumes:
+      - forgejo_secrets:/run/dispatch:ro
+      - ${EXTRA_CA_CERTS_FILE:-./docker/no-extra-ca.pem}:/etc/dispatch/extra-ca.pem:ro
     depends_on:
       dispatch-migrate:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
-      minio-init:
+      forgejo-init:
         condition: service_completed_successfully
       temporal:
         condition: service_started
@@ -264,12 +325,13 @@ services:
       MCP_CREDENTIAL_KEY: ${MCP_CREDENTIAL_KEY:-change-me-local-vault-secret-32-chars-min}
       DATABASE_URL: postgres://${POSTGRES_USER:-dispatch}:${POSTGRES_PASSWORD:-dispatch_local_dev}@postgres:5432/${POSTGRES_DB:-dispatch}
       REDIS_URL: redis://redis:6379
-      OBJECT_STORAGE_ENDPOINT: http://minio:9000
-      OBJECT_STORAGE_REGION: ${OBJECT_STORAGE_REGION:-us-east-1}
-      OBJECT_STORAGE_BUCKET: ${OBJECT_STORAGE_BUCKET:-dispatch-workspaces}
-      OBJECT_STORAGE_ACCESS_KEY_ID: ${OBJECT_STORAGE_ACCESS_KEY_ID:-dispatch_minio}
-      OBJECT_STORAGE_SECRET_ACCESS_KEY: ${OBJECT_STORAGE_SECRET_ACCESS_KEY:-dispatch_minio_secret}
-      OBJECT_STORAGE_FORCE_PATH_STYLE: "true"
+      CODE_HOST: forgejo
+      FORGEJO_URL: http://forgejo:3000
+      FORGEJO_PUBLIC_URL: ${FORGEJO_PUBLIC_URL:-http://localhost:3100}
+      FORGEJO_TOKEN_FILE: /run/dispatch/forgejo-token
+      FORGEJO_ORG: ${FORGEJO_ORG:-dispatch}
+      CODE_HOST_WEBHOOK_BASE_URL: http://dispatch-api:3000
+      CODE_HOST_WEBHOOK_SECRET: ${CODE_HOST_WEBHOOK_SECRET:-change-me-local-webhook-secret}
       TEMPORAL_ADDRESS: temporal:7233
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
       TEMPORAL_TASK_QUEUE: ${TEMPORAL_TASK_QUEUE:-dispatch-agents}
@@ -281,12 +343,16 @@ services:
       DEFAULT_WORKER_MODEL: ${DEFAULT_WORKER_MODEL:-qwen2.5-coder:14b}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-unkernel}
-      OFFLINE_MODE: ${OFFLINE_MODE:-true}
+      OFFLINE_MODE: ${OFFLINE_MODE:-false}
+      SEARCH_URL: ${SEARCH_URL:-http://searxng:8080}
+      NODE_EXTRA_CA_CERTS: /etc/dispatch/extra-ca.pem
       MCP_ALLOW_LOCAL_URLS: ${MCP_ALLOW_LOCAL_URLS:-false}
       LOG_LEVEL: ${LOG_LEVEL:-info}
 
 volumes:
   pg_data:
   redis_data:
-  minio_data:
+  forgejo_data:
+  forgejo_secrets:
+  forgejo_runner_data:
   ollama_data:

@@ -68,6 +68,7 @@ function ConnectedBoardSurface({
   viewMode,
   filteredTasks,
   hasActiveFilters,
+  showProjects,
   onSelectTask,
   onOpenNewTask,
   onClearFilters,
@@ -76,6 +77,8 @@ function ConnectedBoardSurface({
   viewMode: 'board' | 'list';
   filteredTasks: StoredTask[];
   hasActiveFilters: boolean;
+  /** Label each card with its project: all projects are on screen and there is more than one. */
+  showProjects: boolean;
   onSelectTask: (task: StoredTask) => void;
   onOpenNewTask: () => void;
   onClearFilters: () => void;
@@ -90,6 +93,13 @@ function ConnectedBoardSurface({
     return (
       <KanbanBoard
         tasks={filteredTasks}
+        allTasks={data.tasks}
+        projectNames={
+          showProjects && data.projects.length > 1
+            ? Object.fromEntries(data.projects.map((p) => [p.id, p.name]))
+            : null
+        }
+        defaultProjectId={data.projects.find((p) => p.isDefault)?.id ?? null}
         totalTaskCount={data.tasks.length}
         activeWorkerTaskIds={exec.activeWorkerTaskIds}
         pendingApprovalTaskIds={governance.pendingApprovalTaskIds}
@@ -107,6 +117,7 @@ function ConnectedBoardSurface({
         onAskChiefToSteer={onAskChiefToSteer}
         onStopWorker={exec.stopWorker}
         onResumeWorker={exec.resumeWorker}
+        onClearDone={data.clearDoneTasks}
       />
     );
   }
@@ -189,6 +200,7 @@ function ConnectedTaskInspector({
   hasNext,
   onSelectPrev,
   onSelectNext,
+  onOpenTask,
   onClose,
   onAskElena,
 }: {
@@ -197,6 +209,7 @@ function ConnectedTaskInspector({
   hasNext: boolean;
   onSelectPrev: () => void;
   onSelectNext: () => void;
+  onOpenTask: (taskId: string) => void;
   onClose: () => void;
   onAskElena: (prompt: string) => void;
 }) {
@@ -228,6 +241,8 @@ function ConnectedTaskInspector({
       hasNext={hasNext}
       onSelectPrev={onSelectPrev}
       onSelectNext={onSelectNext}
+      onOpenTask={onOpenTask}
+      runningTaskIds={exec.activeWorkerTaskIds}
       onClose={onClose}
       onAskElena={onAskElena}
       onMoveTask={data.moveTask}
@@ -252,6 +267,7 @@ function WorkspaceShell() {
   const ui = useWorkspaceUi({
     isAuthenticated: Boolean(data.user),
     tasks: data.tasks,
+    defaultProjectId: data.projects.find((p) => p.isDefault)?.id ?? null,
     tasksRef: data.tasksRef,
     onSetChiefDraft: exec.setChiefDraft,
   });
@@ -452,6 +468,9 @@ function WorkspaceShell() {
             onSearchChange={ui.setSearchQuery}
             priorityFilter={ui.priorityFilter}
             onPriorityFilterChange={ui.setPriorityFilter}
+            projects={data.projects}
+            projectFilter={ui.projectFilter}
+            onProjectFilterChange={ui.setProjectFilter}
             totalCount={data.tasks.length}
             visibleCount={ui.filteredTasks.length}
             hasActiveFilters={ui.hasActiveFilters}
@@ -464,6 +483,7 @@ function WorkspaceShell() {
               viewMode={ui.viewMode}
               filteredTasks={ui.filteredTasks}
               hasActiveFilters={ui.hasActiveFilters}
+              showProjects={ui.projectFilter === 'all'}
               onSelectTask={(task) => ui.setSelectedTaskId(task.id)}
               onOpenNewTask={() => ui.setNewTaskOpen(true)}
               onClearFilters={ui.clearFilters}
@@ -525,6 +545,8 @@ function WorkspaceShell() {
           <NewTaskModal
             open={ui.newTaskOpen}
             defaultPriority={data.workspaceSettings.defaultPriority}
+            projects={data.projects}
+            defaultProjectId={ui.projectFilter === 'all' ? null : ui.projectFilter}
             onClose={() => ui.setNewTaskOpen(false)}
             onSubmit={data.addBacklogTask}
           />
@@ -567,6 +589,7 @@ function WorkspaceShell() {
         <Suspense fallback={null}>
           <ConnectedTaskInspector
             task={ui.selectedTask}
+            onOpenTask={ui.setSelectedTaskId}
             hasPrev={ui.selectedIndex > 0}
             hasNext={ui.selectedIndex >= 0 && ui.selectedIndex < ui.orderedNavTasks.length - 1}
             onSelectPrev={() => {

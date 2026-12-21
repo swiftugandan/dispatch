@@ -494,9 +494,9 @@ export const CAPABILITIES = [
   {
     index: '02',
     id: undefined,
-    title: 'Isolated compute workspace per card',
-    body: 'Every task receives its own ephemeral directory with Python, Node.js, Bun, and GCC available on demand. Generated scripts, reports, and data files stay inspectable and downloadable.',
-    spec: 'Per-task sandbox · 4 native runtimes · Artifact downloads',
+    title: 'Shared projects, safe parallel work',
+    body: 'Every card works on its own branch of a git project in a throwaway sandbox with Python and Node.js. Changes land through pull requests once reviewed, so specialists can work on the same book, study or codebase at once.',
+    spec: 'Git projects on Forgejo · Branch per card · Review before landing',
   },
   {
     index: '03',
@@ -532,7 +532,7 @@ export const TECH_SPECS = [
   },
   {
     label: 'Compute runtime',
-    detail: 'Ephemeral unkernel Linux Wasm or Node.js sandbox · Synced to S3 / MinIO',
+    detail: 'Throwaway unkernel Linux Wasm or Node.js sandbox · Work saved to git on Forgejo',
   },
   {
     label: 'MCP connectors',
@@ -563,65 +563,66 @@ export const REPO_LAYERS: Record<
   server: {
     label: 'Server & runtime',
     summary:
-      'Express 4 API, libfx actor orchestrator, Streamable HTTP MCP client, and per-task compute sandbox.',
+      'Express API, Temporal workflows and worker, git landing on a code host, and per-turn compute sandboxes.',
     entries: [
       {
-        path: 'server/app.ts',
-        repoPath: 'server/app.ts',
-        role: 'Injectable Express app factory, security headers, rate limits, and modular router wiring.',
-      },
-      {
-        path: 'server/runtime/agentOrchestrator.ts',
-        repoPath: 'server/runtime/agentOrchestrator.ts',
-        role: 'Chief of Staff and specialist SSE turn runners, checkpointing, and live steering.',
-      },
-      {
-        path: 'server/mcpClient.ts',
-        repoPath: 'server/mcpClient.ts',
-        role: 'Streamable HTTP MCP transport with session tracking, pagination, and OAuth 2.1 PKCE.',
-      },
-      {
-        path: 'server/workspaceSandbox.ts',
-        repoPath: 'server/workspaceSandbox.ts',
-        role: 'Per-card isolated directories running Python, Node.js, Bun, and GCC with scrubbed env.',
-      },
-      {
-        path: 'server/routes/',
-        repoPath: 'server/routes',
+        path: 'apps/api/src/',
+        repoPath: 'apps/api/src',
         isDir: true,
-        role: 'Domain routers for agent SSE, MCP connectors, task files, and admin diagnostics.',
+        role: 'Express app factory, security headers, rate limits, routers for the board, runs, projects and code host webhooks.',
+      },
+      {
+        path: 'packages/workflows/src/workflows.ts',
+        repoPath: 'packages/workflows/src/workflows.ts',
+        role: 'One durable workflow per task (turns, review, landing) and one per owner for Elena.',
+      },
+      {
+        path: 'apps/worker/src/landing.ts',
+        repoPath: 'apps/worker/src/landing.ts',
+        role: 'Publishes each turn as a pull request, reads checks and conflicts, and records what landed.',
+      },
+      {
+        path: 'packages/runtime/src/git/',
+        repoPath: 'packages/runtime/src/git',
+        isDir: true,
+        role: 'Task workspaces with hidden checkpoint refs, and the code host interface with its Forgejo adapter.',
+      },
+      {
+        path: 'packages/runtime/src/sandboxExecutor.ts',
+        repoPath: 'packages/runtime/src/sandboxExecutor.ts',
+        role: 'Throwaway unkernel or Node.js sandboxes running Python, Node.js and TypeScript with a scrubbed env.',
       },
     ],
   },
   frontend: {
     label: 'Frontend workspace',
     summary:
-      'React 19 SPA with isolated streaming contexts, drag-and-drop Kanban board, and tabbed card inspector.',
+      'React 19 SPA with live run streams, a drag-and-drop Kanban board, and a card inspector with readable diffs.',
     entries: [
       {
-        path: 'src/App.tsx',
-        repoPath: 'src/App.tsx',
+        path: 'apps/web/src/App.tsx',
+        repoPath: 'apps/web/src/App.tsx',
         role: 'Local auth gate, workspace provider composition, and keyboard-driven board shell.',
       },
       {
-        path: 'src/contexts/ExecutionContext.tsx',
-        repoPath: 'src/contexts/ExecutionContext.tsx',
-        role: 'Split streaming contexts isolating live SSE token deltas and Last-Event-ID reconnects.',
+        path: 'apps/web/src/contexts/ExecutionContext.tsx',
+        repoPath: 'apps/web/src/contexts/ExecutionContext.tsx',
+        role: 'Follows server-side runs over SSE, resuming with Last-Event-ID after a reconnect.',
       },
       {
-        path: 'src/lib/store.ts',
-        repoPath: 'src/lib/store.ts',
-        role: 'Cookie-authenticated REST client for PostgreSQL tasks, logs, settings, and connectors.',
-      },
-      {
-        path: 'src/components/',
-        repoPath: 'src/components',
+        path: 'apps/web/src/components/tasks/',
+        repoPath: 'apps/web/src/components/tasks',
         isDir: true,
-        role: 'Kanban board, Chief dock, tabbed card inspector, S3/MinIO file browser, and MCP governance UI.',
+        role: 'Card inspector: change status, Changes and Browse tabs, checks, and the Needs you actions.',
       },
       {
-        path: 'src/shared/',
-        repoPath: 'src/shared',
+        path: 'apps/web/src/lib/diff.ts',
+        repoPath: 'apps/web/src/lib/diff.ts',
+        role: 'Line and word diff that keeps prose readable, for books and research as well as code.',
+      },
+      {
+        path: 'packages/contracts/src/',
+        repoPath: 'packages/contracts/src',
         isDir: true,
         role: 'Shared domain types, runtime DTOs, and Zod v4 validation schemas used by client and server.',
       },
@@ -630,32 +631,34 @@ export const REPO_LAYERS: Record<
   security: {
     label: 'Security & tests',
     summary:
-      'Owner-scoped PostgreSQL queries, SSRF guards, SHA-256 MCP schema pinning, and automated test suites.',
+      'Owner-scoped PostgreSQL queries, SSRF guards, SHA-256 MCP schema pinning, signed webhooks, and automated test suites.',
     entries: [
       {
-        path: 'server/localAuth.ts',
-        repoPath: 'server/localAuth.ts',
+        path: 'apps/api/src/auth/localAuth.ts',
+        repoPath: 'apps/api/src/auth/localAuth.ts',
         role: 'Salted scrypt hashing, HMAC-signed HttpOnly session cookies, and Origin CSRF checks.',
       },
       {
-        path: 'server/mcpGuard.ts',
-        repoPath: 'server/mcpGuard.ts',
+        path: 'packages/runtime/src/mcp/mcpGuard.ts',
+        repoPath: 'packages/runtime/src/mcp/mcpGuard.ts',
         role: 'SHA-256 tool schema pinning, durable Temporal approvals, and untrusted output framing.',
       },
       {
-        path: 'server/urlSafety.ts',
-        repoPath: 'server/urlSafety.ts',
+        path: 'packages/platform/src/urlSafety.ts',
+        repoPath: 'packages/platform/src/urlSafety.ts',
         role: 'DNS/IP SSRF blocking and safe manual redirect validation for web and MCP fetches.',
       },
       {
-        path: 'tests/routes.test.ts',
-        repoPath: 'tests/routes.test.ts',
-        role: 'Express integration tests covering local auth, Zod validation, S3 quotas, and Temporal routes.',
+        path: 'tests/integration/',
+        repoPath: 'tests/integration',
+        isDir: true,
+        role: 'API, sandbox and code host contract tests, run against a fake host and a real Forgejo.',
       },
       {
-        path: 'tests/mcp.test.ts',
-        repoPath: 'tests/mcp.test.ts',
-        role: 'Unit tests for OAuth PKCE, schema drift quarantine, approval gates, and Postgres vault isolation.',
+        path: 'tests/temporal/',
+        repoPath: 'tests/temporal',
+        isDir: true,
+        role: 'Workflow decisions with a virtual clock, plus the real workflows in the Temporal test server.',
       },
     ],
   },
@@ -663,10 +666,10 @@ export const REPO_LAYERS: Record<
 
 export const REPO_METADATA = [
   { label: 'License', value: 'MIT (Dispatch) · GPL-2.0 notice (unkernel)' },
-  { label: 'Runtime', value: 'Node.js 22.18+ · 12-Factor OCI' },
+  { label: 'Runtime', value: 'Node.js 24+ · 12-Factor OCI' },
   { label: 'Frontend', value: 'React 19 · Vite 8 · Tailwind CSS v4' },
   { label: 'Backend', value: 'Express 4 · Temporal · libfx · Zod v4' },
-  { label: 'Persistence', value: 'PostgreSQL 17 · Redis 7 · MinIO / S3' },
+  { label: 'Persistence', value: 'PostgreSQL 17 · Redis 7 · Forgejo (git)' },
   { label: 'Sandbox', value: 'unkernel Linux Wasm VM / Node.js' },
 ] as const;
 
@@ -682,7 +685,7 @@ export const QUICKSTART_SNIPPETS: Record<
 > = {
   dev: {
     label: '100% Local Stack',
-    note: 'Boots PostgreSQL, Redis, MinIO, Temporal, Ollama, Dispatch API, and Worker with zero cloud accounts.',
+    note: 'Boots PostgreSQL, Redis, Forgejo, Temporal, Ollama, Dispatch API, and Worker with zero cloud accounts.',
     commands: [
       'git clone https://github.com/swiftugandan/dispatch.git',
       'cd dispatch && cp .env.example .env',

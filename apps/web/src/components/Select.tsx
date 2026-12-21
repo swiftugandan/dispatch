@@ -18,6 +18,8 @@ interface SelectProps<T extends string | number> {
   ariaLabel?: string;
   className?: string;
   disabled?: boolean;
+  /** `compact` matches the 32px toolbar controls on wider screens. */
+  size?: 'default' | 'compact';
 }
 
 interface MenuPosition {
@@ -35,6 +37,7 @@ export function Select<T extends string | number>({
   ariaLabel,
   className = '',
   disabled = false,
+  size = 'default',
 }: SelectProps<T>) {
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -274,10 +277,16 @@ export function Select<T extends string | number>({
         aria-activedescendant={open ? `${listboxId}-opt-${activeIndex}` : undefined}
         onClick={() => !disabled && setOpen((prev) => !prev)}
         onKeyDown={handleKeyDown}
-        className={`${hasExplicitWidth ? '' : 'w-full '}min-h-[44px] sm:min-h-0 px-3.5 py-2.5 text-left text-[15px] sm:text-[13.5px] bg-white border rounded-md flex items-center justify-between gap-3 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+        className={`${hasExplicitWidth ? '' : 'w-full '}${
+          size === 'compact'
+            ? 'h-10 sm:h-8 px-3 sm:px-2.5 text-[15px] sm:text-[12.5px] rounded-lg'
+            : 'min-h-[44px] sm:min-h-0 px-3.5 py-2.5 text-[15px] sm:text-[13.5px] rounded-md'
+        } text-left bg-white border flex items-center justify-between gap-3 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
           open
             ? 'border-[#1D4ED8] ring-2 ring-[#1D4ED8]/15'
-            : 'border-[#D1D5DB] hover:border-[#9CA3AF]'
+            : size === 'compact'
+              ? 'border-[#E2E5E9] hover:border-[#CBD2DA]'
+              : 'border-[#D1D5DB] hover:border-[#9CA3AF]'
         } focus:outline-none focus:border-[#1D4ED8] focus:ring-2 focus:ring-[#1D4ED8]/15 ${className}`}
       >
         <span className="flex items-center gap-2.5 min-w-0">

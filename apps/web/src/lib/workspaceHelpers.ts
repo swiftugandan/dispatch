@@ -69,6 +69,12 @@ export function formatToolActionLabel(
     }
     case 'create_task':
       return `Created "${String(input.title ?? 'task').slice(0, 48)}"`;
+    case 'revise_plan':
+      return `Revised plan ${String(input.plan ?? '')}`;
+    case 'plan_task': {
+      const steps = Array.isArray(input.steps) ? input.steps.length : 0;
+      return `Planned ${String(input.taskId ?? input.title ?? 'work')} in ${steps} steps`;
+    }
     case 'move_task':
       return `Moved ${String(input.taskId ?? '')} → ${String(input.column ?? '').replace(/_/g, ' ')}`;
     case 'review_task':
