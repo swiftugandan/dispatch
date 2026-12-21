@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -9,6 +9,7 @@ import {
   MessageSquare,
   Pencil,
   RefreshCw,
+  RotateCcw,
   Square,
   Trash2,
   X,
@@ -225,6 +226,7 @@ interface TaskInspectorDrawerProps {
   onAskElena: (prompt: string) => void;
   onMoveTask: (taskId: string, targetColumn: ColumnId) => Promise<void>;
   onStopWorker?: (taskId: string) => void;
+  onResumeWorker?: (task: StoredTask) => void;
   onUpdateDetails: (
     taskId: string,
     updates: { title: string; description: string; priority: PriorityLevel },
@@ -253,6 +255,7 @@ export function TaskInspectorDrawer({
   onAskElena,
   onMoveTask,
   onStopWorker,
+  onResumeWorker,
   onUpdateDetails,
   onDelete,
 }: TaskInspectorDrawerProps) {
@@ -292,6 +295,15 @@ export function TaskInspectorDrawer({
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [copiedFile, setCopiedFile] = useState(false);
   const [filesRefreshTick, setFilesRefreshTick] = useState(0);
+  const copyFileTimerRef = useRef<number | null>(null);
+  const copyMdTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyFileTimerRef.current !== null) window.clearTimeout(copyFileTimerRef.current);
+      if (copyMdTimerRef.current !== null) window.clearTimeout(copyMdTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     setConfirmDelete(false);
@@ -311,14 +323,14 @@ export function TaskInspectorDrawer({
     }
   }, [task?.id]);
 
-  // Fetch isolated workspace file listing only when Files tab is open or task changes initially
+  // Fetch isolated workspace file listing strictly when the Files tab is active
   useEffect(() => {
     if (!task) {
       setWsFiles([]);
       setWsTotalBytes(0);
       return;
     }
-    if (activeTab !== 'files' && filesRefreshTick === 0) return;
+    if (activeTab !== 'files') return;
     let cancelled = false;
     setLoadingFiles(true);
     setFilesError(null);
@@ -414,7 +426,8 @@ export function TaskInspectorDrawer({
     try {
       await navigator.clipboard.writeText(filePreview.content);
       setCopiedFile(true);
-      setTimeout(() => setCopiedFile(false), 1600);
+      if (copyFileTimerRef.current !== null) window.clearTimeout(copyFileTimerRef.current);
+      copyFileTimerRef.current = window.setTimeout(() => setCopiedFile(false), 1600);
     } catch {
       // ignore
     }
@@ -516,7 +529,8 @@ export function TaskInspectorDrawer({
     try {
       await navigator.clipboard.writeText(task.deliverable);
       setCopiedMd(true);
-      setTimeout(() => setCopiedMd(false), 1600);
+      if (copyMdTimerRef.current !== null) window.clearTimeout(copyMdTimerRef.current);
+      copyMdTimerRef.current = window.setTimeout(() => setCopiedMd(false), 1600);
     } catch {
       // clipboard unavailable
     }
@@ -676,17 +690,29 @@ export function TaskInspectorDrawer({
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    onAskElena(suggestedChiefPrompt);
-                    onClose();
-                  }}
-                  className="inline-flex items-center justify-center gap-1.5 min-h-[42px] sm:min-h-0 px-3.5 sm:px-3 py-1.5 text-[13px] sm:text-[12.5px] font-medium text-[#1D4ED8] bg-[#EFF6FF] hover:bg-[#DBEAFE] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <MessageSquare className="w-3.5 h-3.5" />
-                  {actionLabel}
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {task.column === 'in_progress' && !isRunning && task.assigneeId !== 'none' && onResumeWorker && (
+                    <button
+                      type="button"
+                      onClick={() => onResumeWorker(task)}
+                      className="inline-flex items-center justify-center gap-1.5 min-h-[42px] sm:min-h-0 px-3.5 sm:px-3 py-1.5 text-[13px] sm:text-[12.5px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Resume run
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onAskElena(suggestedChiefPrompt);
+                      onClose();
+                    }}
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[42px] sm:min-h-0 px-3.5 sm:px-3 py-1.5 text-[13px] sm:text-[12.5px] font-medium text-[#1D4ED8] bg-[#EFF6FF] hover:bg-[#DBEAFE] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    {actionLabel}
+                  </button>
+                </div>
               </div>
 
               {/* Touch-friendly Stage switcher (mobile & tablet move control) */}

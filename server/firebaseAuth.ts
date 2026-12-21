@@ -165,6 +165,10 @@ export async function requireFirebaseAuth(
       res.status(401).json({ ok: false, error: 'Authentication required.' });
       return;
     }
+    if (!user.emailVerified) {
+      res.status(403).json({ ok: false, error: 'Verified email address required.' });
+      return;
+    }
     req.firebaseUser = user;
     next();
   } catch (err) {

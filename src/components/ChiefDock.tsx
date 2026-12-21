@@ -61,6 +61,13 @@ export function ChiefDock({
   const stickToBottomRef = useRef(true);
   const [confirmReset, setConfirmReset] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -86,7 +93,11 @@ export function ChiefDock({
     try {
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
-      setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1600);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(
+        () => setCopiedId((prev) => (prev === id ? null : prev)),
+        1600,
+      );
     } catch {
       // clipboard unavailable
     }

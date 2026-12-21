@@ -1,3 +1,17 @@
+export function parseSseEventBlock(rawBlock: string): string | null {
+  const dataLines: string[] = [];
+  for (const rawLine of rawBlock.split(/\r?\n/)) {
+    if (!rawLine || rawLine.startsWith(':')) continue;
+    if (rawLine.startsWith('data:')) {
+      const value = rawLine.slice(5);
+      dataLines.push(value.startsWith(' ') ? value.slice(1) : value);
+    }
+  }
+  if (dataLines.length === 0) return null;
+  const joined = dataLines.join('\n').trim();
+  return joined || null;
+}
+
 export async function streamSsePost(
   url: string,
   body: Record<string, unknown>,
@@ -32,15 +46,11 @@ export async function streamSsePost(
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
 
-    const parts = buffer.split('\n\n');
+    const parts = buffer.split(/\r?\n\r?\n/);
     buffer = parts.pop() ?? '';
 
     for (const rawBlock of parts) {
-      const line = rawBlock
-        .split('\n')
-        .find((l) => l.startsWith('data:'));
-      if (!line) continue;
-      const jsonStr = line.slice(5).trim();
+      const jsonStr = parseSseEventBlock(rawBlock);
       if (!jsonStr) continue;
       try {
         const parsed = JSON.parse(jsonStr);
@@ -51,14 +61,12 @@ export async function streamSsePost(
     }
   }
 
-  if (buffer.trim().startsWith('data:')) {
-    const jsonStr = buffer.trim().slice(5).trim();
-    if (jsonStr) {
-      try {
-        await onEvent(JSON.parse(jsonStr));
-      } catch {
-        // ignore trailing partial chunk
-      }
+  const trailing = parseSseEventBlock(buffer);
+  if (trailing) {
+    try {
+      await onEvent(JSON.parse(trailing));
+    } catch {
+      // ignore trailing partial chunk
     }
   }
 }

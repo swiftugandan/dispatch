@@ -41,8 +41,6 @@ const ALLOWED_COMMANDS = new Set([
   'diff',
   'sort',
   'uniq',
-  'sed',
-  'awk',
   'jq',
   'touch',
   'stat',
@@ -357,13 +355,26 @@ const DISALLOWED_FIND_FLAGS = new Set([
   '-fls',
 ]);
 
+const DISALLOWED_RUNTIME_FLAGS = new Set([
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '--preload',
+  '--env-file',
+  '--env-file-if-exists',
+  '--cwd',
+  '--config',
+]);
+
 function checkPathTokenInsideWorkspace(taskDirReal: string, token: string): void {
   if (!token || token === '/dev/null') return;
   if (token.startsWith('~')) {
     throw new Error(`Tilde path expansion is not allowed: ${token}`);
   }
-  // Reject absolute host paths unless strictly inside the task workspace.
-  if (token.startsWith('/') && !token.startsWith('//')) {
+  // Reject any absolute host path (including POSIX double-slash //etc/passwd) unless inside task workspace.
+  if (token.startsWith('/')) {
     const resolved = path.resolve(token);
     if (resolved !== taskDirReal && !resolved.startsWith(taskDirReal + path.sep)) {
       throw new Error(`Argument references disallowed host path: ${token}`);
@@ -378,6 +389,7 @@ function checkPathTokenInsideWorkspace(taskDirReal: string, token: string): void
 }
 
 function validateArgsInsideWorkspace(taskDirReal: string, cmd: string, args: string[]): void {
+  const isRuntimeCmd = cmd === 'node' || cmd === 'bun' || cmd === 'python3';
   for (const arg of args) {
     if (arg.includes('\0')) {
       throw new Error('Invalid null byte in command argument.');
@@ -385,13 +397,24 @@ function validateArgsInsideWorkspace(taskDirReal: string, cmd: string, args: str
     if (cmd === 'find' && DISALLOWED_FIND_FLAGS.has(arg)) {
       throw new Error(`Flag "${arg}" is not allowed with find in the sandbox.`);
     }
+    if (isRuntimeCmd) {
+      const flagName = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
+      if (DISALLOWED_RUNTIME_FLAGS.has(flagName)) {
+        throw new Error(`Flag "${flagName}" is not allowed with ${cmd} in the sandbox.`);
+      }
+    }
     if (cmd === 'echo') continue;
 
-    // Inspect both bare args and --flag=value segments.
+    // Inspect bare args, --flag=value segments, and attached short-flag paths (e.g. -f/etc/passwd, -I/etc).
     checkPathTokenInsideWorkspace(taskDirReal, arg);
     const eqIdx = arg.indexOf('=');
     if (arg.startsWith('-') && eqIdx > 0) {
       checkPathTokenInsideWorkspace(taskDirReal, arg.slice(eqIdx + 1));
+    } else if (/^-[a-zA-Z]+/.test(arg) && !arg.startsWith('--')) {
+      const attached = arg.replace(/^-[a-zA-Z]+/, '');
+      if (attached.startsWith('/') || attached.startsWith('~') || attached.includes('..')) {
+        checkPathTokenInsideWorkspace(taskDirReal, attached);
+      }
     }
 
     // If a non-flag argument resolves to an existing path inside the workspace, ensure it isn't a symlink escaping it.

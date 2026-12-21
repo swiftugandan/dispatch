@@ -15,6 +15,7 @@ import {
   runSandboxCommand,
   writeWorkspaceFile,
 } from '../server/workspaceSandbox.ts';
+import { parseSseEventBlock } from '../src/lib/sse.ts';
 import {
   countWords,
   formatBytes,
@@ -38,6 +39,8 @@ describe('server/urlSafety', () => {
       '192.0.2.1',
       '192.168.1.1',
       '198.18.0.1',
+      '198.51.100.1',
+      '203.0.113.1',
       '224.0.0.1',
       '255.255.255.255',
     ];
@@ -66,6 +69,8 @@ describe('server/urlSafety', () => {
       '::ffff:169.254.169.254',
       '::ffff:7f00:1',
       '0:0:0:0:0:ffff:7f00:0001',
+      '100::1',
+      '2001:db8::1',
     ];
     for (const ip of blocked) {
       assert.equal(isBlockedIpAddress(ip), true, `Expected ${ip} to be blocked`);
@@ -171,15 +176,27 @@ describe('server/workspaceSandbox', () => {
     }
   });
 
-  it('blocks disallowed commands, find -exec, and host path arguments', async () => {
+  it('blocks disallowed commands, shell gadgets, double-slash/attached host paths, and runtime preload flags', async () => {
     try {
       await assert.rejects(() => runSandboxCommand(ownerId, taskId, 'tar', ['-cf', 'a.tar', '.']));
+      await assert.rejects(() => runSandboxCommand(ownerId, taskId, 'awk', ['BEGIN{system("id")}']));
+      await assert.rejects(() => runSandboxCommand(ownerId, taskId, 'sed', ['-n', '1p', 'a.txt']));
       await assert.rejects(() =>
         runSandboxCommand(ownerId, taskId, 'find', ['.', '-exec', 'echo', '{}', ';']),
       );
       await assert.rejects(() => runSandboxCommand(ownerId, taskId, 'cat', ['/etc/passwd']));
+      await assert.rejects(() => runSandboxCommand(ownerId, taskId, 'cat', ['//etc/passwd']));
       await assert.rejects(() =>
         runSandboxCommand(ownerId, taskId, 'grep', ['--file=/etc/passwd', 'root']),
+      );
+      await assert.rejects(() =>
+        runSandboxCommand(ownerId, taskId, 'grep', ['-f/etc/passwd', 'root']),
+      );
+      await assert.rejects(() =>
+        runSandboxCommand(ownerId, taskId, 'node', ['--env-file=.env', 'script.mjs']),
+      );
+      await assert.rejects(() =>
+        runSandboxCommand(ownerId, taskId, 'node', ['-r', './evil.js', 'script.mjs']),
       );
     } finally {
       deleteTaskWorkspace(ownerId, taskId);
@@ -241,5 +258,24 @@ describe('src/shared/format', () => {
     assert.equal(formatTokenCount(420), '420');
     assert.equal(formatTokenCount(1520), '1.5k');
     assert.equal(formatTokenCount(1_250_000), '1.25M');
+  });
+});
+
+describe('src/lib/sse', () => {
+  it('parses single-line, multi-line, CRLF, and comment SSE frames per spec', () => {
+    assert.equal(parseSseEventBlock(': keepalive'), null);
+    assert.equal(parseSseEventBlock('   '), null);
+    assert.equal(
+      parseSseEventBlock('event: message\ndata: {"type":"text_delta","delta":"hi"}'),
+      '{"type":"text_delta","delta":"hi"}',
+    );
+    assert.equal(
+      parseSseEventBlock('data: {"type":"done",\r\ndata: "ok":true}'),
+      '{"type":"done",\n"ok":true}',
+    );
+    const parsed = JSON.parse(
+      parseSseEventBlock(': comment\ndata: {"a":1,\ndata: "b":2}') ?? '{}',
+    );
+    assert.deepEqual(parsed, { a: 1, b: 2 });
   });
 });

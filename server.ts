@@ -109,6 +109,8 @@ function workerTurnKey(ownerId: string, taskId: string): string {
 const MAX_CONCURRENT_WORKERS_PER_USER = 4;
 const MAX_TASKS_PER_REQUEST = 200;
 const MAX_CHECKPOINT_BYTES = 4 * 1024 * 1024;
+const MAX_CHIEF_TURN_MS = 180_000;
+const MAX_WORKER_TURN_MS = 240_000;
 const rateBuckets = new Map<string, number[]>();
 
 function checkRateLimit(key: string, maxRequests: number, windowMs: number): boolean {
@@ -174,6 +176,26 @@ function safePublicError(err: unknown, fallback: string): string {
   const msg = err instanceof Error ? err.message : '';
   if (msg.startsWith('GEMINI_API_KEY is not configured')) return msg;
   if (msg.includes('rate limit') || msg.includes('quota')) return msg;
+  return fallback;
+}
+
+const SAFE_WORKSPACE_ERROR_PREFIXES = [
+  'Invalid task identifier',
+  'File path is required',
+  'Invalid path character',
+  'Use relative paths',
+  'Path traversal outside',
+  'Access outside the',
+  'File not found',
+  'Not a regular file',
+  'File exceeds ',
+];
+
+function safeWorkspaceError(err: unknown, fallback: string): string {
+  const msg = err instanceof Error ? err.message : '';
+  if (SAFE_WORKSPACE_ERROR_PREFIXES.some((prefix) => msg.startsWith(prefix))) {
+    return msg;
+  }
   return fallback;
 }
 
@@ -1361,11 +1383,15 @@ async function startServer() {
 
   // Authenticated runtime & admin status endpoint
   app.get('/api/admin/status', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const user = req.firebaseUser!;
+    if (!checkRateLimit(`admin:${user.uid}`, 30, 60_000)) {
+      res.status(429).json({ ok: false, error: 'Too many status requests. Please wait a moment.' });
+      return;
+    }
     try {
       const backend = await getBackendInfo();
-      const user = req.firebaseUser!;
       const isAdmin = Boolean(
-        user.emailVerified && user.email && user.email.toLowerCase() === ADMIN_EMAIL,
+        ADMIN_EMAIL && user.emailVerified && user.email && user.email.toLowerCase() === ADMIN_EMAIL,
       );
       const ownerActiveIds = getActiveTaskIdsForOwner(user.uid);
       res.json({
@@ -1410,6 +1436,11 @@ async function startServer() {
     const heartbeat = startSseHeartbeat(res);
 
     const abortController = new AbortController();
+    let turnTimedOut = false;
+    const turnTimeout = setTimeout(() => {
+      turnTimedOut = true;
+      abortController.abort();
+    }, MAX_CHIEF_TURN_MS);
     res.on('close', () => {
       if (!res.writableEnded) abortController.abort();
     });
@@ -1638,12 +1669,20 @@ async function startServer() {
         model: chiefModel,
       });
     } catch (err) {
-      console.error('Chief chat error:', err);
-      sendSse(res, {
-        type: 'error',
-        message: safePublicError(err, 'Chief of Staff request failed. Please try again.'),
-      });
+      if (turnTimedOut) {
+        sendSse(res, {
+          type: 'error',
+          message: 'Chief of Staff turn timed out after 3 minutes. Please retry with a narrower request.',
+        });
+      } else {
+        console.error('Chief chat error:', err);
+        sendSse(res, {
+          type: 'error',
+          message: safePublicError(err, 'Chief of Staff request failed. Please try again.'),
+        });
+      }
     } finally {
+      clearTimeout(turnTimeout);
       clearInterval(heartbeat);
       if (engine) {
         try {
@@ -1700,6 +1739,11 @@ async function startServer() {
       typeof req.body?.checkpoint === 'string' ? req.body.checkpoint : null;
 
     const abortController = new AbortController();
+    let turnTimedOut = false;
+    const turnTimeout = setTimeout(() => {
+      turnTimedOut = true;
+      abortController.abort();
+    }, MAX_WORKER_TURN_MS);
     res.on('close', () => {
       if (!res.writableEnded) abortController.abort();
     });
@@ -1826,6 +1870,13 @@ async function startServer() {
         console.warn('Could not snapshot worker checkpoint:', cpErr);
       }
 
+      let workspaceFiles: string[] = [];
+      try {
+        workspaceFiles = listWorkspaceFiles(ownerId, taskId).files.map((f) => f.path);
+      } catch {
+        // ignore listing errors
+      }
+
       sendSse(res, {
         type: 'done',
         stopReason: result.stopReason,
@@ -1834,14 +1885,23 @@ async function startServer() {
         checkpoint: nextCheckpoint,
         checkpointBytes,
         model: workerModel,
+        workspaceFiles,
       });
     } catch (err) {
-      console.error(`Worker ${actorId} error on ${taskId}:`, err);
-      sendSse(res, {
-        type: 'error',
-        message: safePublicError(err, 'Agent execution failed. Please retry.'),
-      });
+      if (turnTimedOut) {
+        sendSse(res, {
+          type: 'error',
+          message: 'Agent run timed out after 4 minutes. You can resume or narrow the task scope.',
+        });
+      } else {
+        console.error(`Worker ${actorId} error on ${taskId}:`, err);
+        sendSse(res, {
+          type: 'error',
+          message: safePublicError(err, 'Agent execution failed. Please retry.'),
+        });
+      }
     } finally {
+      clearTimeout(turnTimeout);
       clearInterval(heartbeat);
       if (activeTurnRef && activeWorkerTurns.get(turnKey)?.turn === activeTurnRef) {
         activeWorkerTurns.delete(turnKey);
@@ -1860,6 +1920,10 @@ async function startServer() {
   // Direct tenant-scoped steering endpoint (invoked when Chief of Staff or user steers an active task)
   app.post('/api/agent/steer', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
     const ownerId = req.firebaseUser!.uid;
+    if (!checkRateLimit(`steer:${ownerId}`, 30, 60_000)) {
+      res.status(429).json({ ok: false, error: 'Too many steer requests. Please wait a moment.' });
+      return;
+    }
     const taskId = clampString(req.body?.taskId, 128);
     const guidance = clampString(req.body?.guidance, 1200).trim();
     if (!taskId || !guidance) {
@@ -1875,36 +1939,52 @@ async function startServer() {
       active.turn.steer(guidance);
       res.json({ ok: true, actorId: active.actorId, taskId });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      console.error('Steer error:', err);
+      res.status(500).json({ ok: false, error: 'Could not apply steering guidance.' });
     }
   });
 
   // Authenticated per-task compute workspace endpoints (list, preview, download, delete)
   app.get('/api/workspace/:taskId/files', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const ownerId = req.firebaseUser!.uid;
+    if (!checkRateLimit(`workspace:${ownerId}`, 60, 60_000)) {
+      res.status(429).json({ error: 'Too many workspace requests. Please wait a moment.' });
+      return;
+    }
     try {
-      const listing = listWorkspaceFiles(req.firebaseUser!.uid, String(req.params.taskId ?? ''));
+      const listing = listWorkspaceFiles(ownerId, String(req.params.taskId ?? ''));
       res.json(listing);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(400).json({ error: safeWorkspaceError(err, 'Could not list workspace files.') });
     }
   });
 
   app.get('/api/workspace/:taskId/file', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const ownerId = req.firebaseUser!.uid;
+    if (!checkRateLimit(`workspace:${ownerId}`, 60, 60_000)) {
+      res.status(429).json({ error: 'Too many workspace requests. Please wait a moment.' });
+      return;
+    }
     try {
       const relPath = typeof req.query.path === 'string' ? req.query.path : '';
-      const file = readWorkspaceFile(req.firebaseUser!.uid, String(req.params.taskId ?? ''), relPath);
+      const file = readWorkspaceFile(ownerId, String(req.params.taskId ?? ''), relPath);
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.json(file);
     } catch (err) {
-      res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(404).json({ error: safeWorkspaceError(err, 'Workspace file could not be read.') });
     }
   });
 
   app.get('/api/workspace/:taskId/download', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const ownerId = req.firebaseUser!.uid;
+    if (!checkRateLimit(`workspace:${ownerId}`, 60, 60_000)) {
+      res.status(429).json({ error: 'Too many workspace requests. Please wait a moment.' });
+      return;
+    }
     try {
       const relPath = typeof req.query.path === 'string' ? req.query.path : '';
       const { filename, buffer } = readWorkspaceFileBuffer(
-        req.firebaseUser!.uid,
+        ownerId,
         String(req.params.taskId ?? ''),
         relPath,
       );
@@ -1914,16 +1994,21 @@ async function startServer() {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.send(buffer);
     } catch (err) {
-      res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(404).json({ error: safeWorkspaceError(err, 'Workspace file could not be downloaded.') });
     }
   });
 
   app.delete('/api/workspace/:taskId', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const ownerId = req.firebaseUser!.uid;
+    if (!checkRateLimit(`workspace:${ownerId}`, 60, 60_000)) {
+      res.status(429).json({ ok: false, error: 'Too many workspace requests. Please wait a moment.' });
+      return;
+    }
     try {
-      deleteTaskWorkspace(req.firebaseUser!.uid, String(req.params.taskId ?? ''));
+      deleteTaskWorkspace(ownerId, String(req.params.taskId ?? ''));
       res.json({ ok: true });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      res.status(400).json({ ok: false, error: safeWorkspaceError(err, 'Could not delete workspace.') });
     }
   });
 
@@ -1938,8 +2023,24 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+      }),
+    );
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      }),
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

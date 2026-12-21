@@ -21,7 +21,7 @@ function isBlockedIpv4(ip: string): boolean {
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
     return true;
   }
-  const [a, b] = parts;
+  const [a, b, c] = parts;
   if (a === 0 || a === 10 || a === 127) return true; // "this", private, loopback
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
   if (a === 169 && b === 254) return true; // link-local / cloud metadata
@@ -29,6 +29,8 @@ function isBlockedIpv4(ip: string): boolean {
   if (a === 192 && b === 0) return true; // IETF protocol / TEST-NET-1
   if (a === 192 && b === 168) return true; // private 192.168.0.0/16
   if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
   if (a >= 224) return true; // multicast & reserved
   return false;
 }
@@ -64,6 +66,8 @@ export function isBlockedIpAddress(rawIp: string): boolean {
     if (/^fe[89ab]/i.test(ip)) return true; // link-local fe80::/10
     if (ip.startsWith('ff')) return true; // multicast ff00::/8
     if (ip.startsWith('64:ff9b:')) return true; // NAT64 well-known prefix
+    if (/^0*100::/i.test(ip) || /^0*100:0*:0*:0*:/i.test(ip)) return true; // discard-only 100::/64
+    if (/^2001:0*db8:/i.test(ip)) return true; // documentation 2001:db8::/32
     return false;
   }
   return true;
@@ -215,7 +219,11 @@ function requestPinnedHop(
             'text/html,application/xhtml+xml,application/xml,application/json,text/plain;q=0.9,*/*;q=0.5',
           'Accept-Encoding': 'identity',
         },
-        lookup: (_hostname, _opts, cb) => {
+        lookup: (_hostname, opts, cb) => {
+          if (opts && typeof opts === 'object' && opts.all) {
+            cb(null, [{ address: target.pinnedAddress, family: target.pinnedFamily }]);
+            return;
+          }
           cb(null, target.pinnedAddress, target.pinnedFamily);
         },
       },
@@ -239,6 +247,16 @@ function requestPinnedHop(
         }
 
         const encoding = String(res.headers['content-encoding'] ?? '').toLowerCase();
+        const isCompressed = encoding === 'gzip' || encoding === 'deflate' || encoding === 'br';
+        let rawWireBytes = 0;
+        if (isCompressed) {
+          res.on('data', (chunk: Buffer) => {
+            rawWireBytes += chunk.byteLength;
+            if (rawWireBytes > maxBytes) {
+              res.destroy();
+            }
+          });
+        }
         const stream: NodeJS.ReadableStream =
           encoding === 'gzip'
             ? res.pipe(zlib.createGunzip())
@@ -250,6 +268,7 @@ function requestPinnedHop(
 
         readStreamCapped(stream, maxBytes)
           .then((buf) => {
+            if (!res.destroyed) res.destroy();
             headers.delete('content-encoding');
             headers.delete('content-length');
             resolve({ status, headers, body: buf });

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -208,19 +208,28 @@ export function AdminSettingsModal({
     setPendingNav(null);
   };
 
+  const requestCloseRef = useRef<() => void>(() => {});
+  const saveTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+    };
+  }, []);
+
   // Escape key respects unsaved-changes guard
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.defaultPrevented) {
-        requestClose();
+        requestCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, [open]);
 
-  const fetchRuntimeStatus = async () => {
+  const fetchRuntimeStatus = useCallback(async () => {
     setLoadingStatus(true);
     setStatusError(null);
     try {
@@ -238,14 +247,13 @@ export function AdminSettingsModal({
     } finally {
       setLoadingStatus(false);
     }
-  };
+  }, [getIdToken]);
 
   useEffect(() => {
     if (open && (activeTab === 'compute' || activeTab === 'data')) {
       void fetchRuntimeStatus();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, activeTab]);
+  }, [open, activeTab, fetchRuntimeStatus]);
 
   if (!open) return null;
 
@@ -325,7 +333,8 @@ export function AdminSettingsModal({
         });
       }
       setSaveState('saved');
-      setTimeout(() => setSaveState('idle'), 2500);
+      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = window.setTimeout(() => setSaveState('idle'), 2500);
     } catch (err) {
       setSaveState('error');
       setSaveError(err instanceof Error ? err.message : 'Could not save settings.');
@@ -349,7 +358,8 @@ export function AdminSettingsModal({
         model: 'default',
       });
       setSaveState('saved');
-      setTimeout(() => setSaveState('idle'), 2500);
+      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = window.setTimeout(() => setSaveState('idle'), 2500);
     } catch (err) {
       setSaveState('error');
       setSaveError(err instanceof Error ? err.message : 'Could not reset agent.');
@@ -406,6 +416,7 @@ export function AdminSettingsModal({
     }
     onClose();
   };
+  requestCloseRef.current = requestClose;
 
   const confirmDiscardNav = () => {
     const action = pendingNav;

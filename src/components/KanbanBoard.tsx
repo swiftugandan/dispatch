@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { ArrowRight, Plus, Square } from 'lucide-react';
+import { ArrowRight, Plus, RotateCcw, Square } from 'lucide-react';
 import { ActorAvatar } from './ActorAvatar';
 import {
   ACTOR_ROSTER,
@@ -30,6 +30,7 @@ interface KanbanBoardProps {
   onAskChiefToTriage: () => void;
   onAskChiefToSteer: (task: StoredTask) => void;
   onStopWorker?: (taskId: string) => void;
+  onResumeWorker?: (task: StoredTask) => void;
 }
 
 const PRIORITY_TEXT_CLASS: Record<PriorityLevel, string> = {
@@ -69,11 +70,23 @@ export function KanbanBoard({
   onAskChiefToTriage,
   onAskChiefToSteer,
   onStopWorker,
+  onResumeWorker,
 }: KanbanBoardProps) {
   const [draggingTaskId, setDraggingTaskId] = useState<string | null>(null);
   const [dragOverColumn, setDragOverColumn] = useState<ColumnId | null>(null);
   const [activeMobileLane, setActiveMobileLane] = useState<ColumnId>('backlog');
   const [didPickInitialLane, setDidPickInitialLane] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 768px)').matches : true,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(min-width: 768px)');
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
   // Automatically pick the first non-empty lane on initial load for mobile users.
   useEffect(() => {
@@ -274,8 +287,9 @@ export function KanbanBoard({
               <div
                 key={columnId}
                 id={`board-panel-${columnId}`}
-                role="tabpanel"
-                aria-labelledby={`board-tab-${columnId}`}
+                role={isDesktop ? 'region' : 'tabpanel'}
+                aria-label={isDesktop ? `${COLUMN_LABELS[columnId]} lane` : undefined}
+                aria-labelledby={isDesktop ? undefined : `board-tab-${columnId}`}
                 onDragOver={(e) => handleDragOver(e, columnId)}
                 onDragLeave={(e) => {
                   if (
@@ -331,6 +345,9 @@ export function KanbanBoard({
                         : task.liveStatus;
                       const wordCount = task.deliverable ? countWords(task.deliverable) : 0;
 
+                      const isInterrupted =
+                        columnId === 'in_progress' && !isRunning && task.assigneeId !== 'none';
+
                       return (
                         <motion.div
                           key={task.id}
@@ -346,83 +363,115 @@ export function KanbanBoard({
                           }
                           onDragEnd={handleDragEnd}
                         >
-                          <button
-                            type="button"
-                            onClick={() => onSelectTask(task)}
-                            className={`w-full text-left bg-white border rounded-xl p-3.5 transition-colors group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] ${
+                          <div
+                            className={`bg-white border rounded-xl transition-colors group ${
                               isRunning
                                 ? 'border-[#93C5FD]'
-                                : 'border-[#E2E5E9] hover:border-[#CBD5E1]'
+                                : isInterrupted
+                                  ? 'border-[#FCD34D]'
+                                  : 'border-[#E2E5E9] hover:border-[#CBD5E1]'
                             }`}
                           >
-                            {/* Quiet unboxed metadata line */}
-                            <div className="flex items-center justify-between gap-2 text-[11.5px] text-[#64748B] tabular-nums">
-                              <div className="flex items-center gap-1.5 min-w-0">
-                                <span className="font-mono font-medium text-[#475569]">
-                                  {task.code}
-                                </span>
-                                <span aria-hidden="true">·</span>
-                                <span className={PRIORITY_TEXT_CLASS[task.priority]}>
-                                  {PRIORITY_LABEL[task.priority]}
-                                </span>
-                                {task.revisionCount > 0 && (
-                                  <>
-                                    <span aria-hidden="true">·</span>
-                                    <span>Rev {task.revisionCount}</span>
-                                  </>
+                            <button
+                              type="button"
+                              onClick={() => onSelectTask(task)}
+                              onKeyDown={(e) => {
+                                if (isRunning || !e.altKey) return;
+                                const idx = COLUMN_ORDER.indexOf(task.column);
+                                if (e.key === 'ArrowRight' && idx < COLUMN_ORDER.length - 1) {
+                                  e.preventDefault();
+                                  onMoveTask(task.id, COLUMN_ORDER[idx + 1]);
+                                } else if (e.key === 'ArrowLeft' && idx > 0) {
+                                  e.preventDefault();
+                                  onMoveTask(task.id, COLUMN_ORDER[idx - 1]);
+                                }
+                              }}
+                              aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight"
+                              className="w-full text-left p-3.5 cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8]"
+                            >
+                              {/* Quiet unboxed metadata line */}
+                              <div className="flex items-center justify-between gap-2 text-[11.5px] text-[#64748B] tabular-nums">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="font-mono font-medium text-[#475569]">
+                                    {task.code}
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span className={PRIORITY_TEXT_CLASS[task.priority]}>
+                                    {PRIORITY_LABEL[task.priority]}
+                                  </span>
+                                  {task.revisionCount > 0 && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>Rev {task.revisionCount}</span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+
+                              <h3 className="mt-1.5 text-[13.5px] font-semibold text-[#111318] leading-snug group-hover:text-[#1D4ED8] transition-colors line-clamp-2">
+                                {task.title}
+                              </h3>
+
+                              {task.description && (
+                                <p className="mt-1 text-[12px] text-[#64748B] leading-relaxed line-clamp-2">
+                                  {task.description}
+                                </p>
+                              )}
+
+                              {/* Live execution status */}
+                              {(isRunning || (liveCaption && columnId !== 'backlog')) && (
+                                <p
+                                  className={`mt-2.5 text-[11.5px] leading-snug line-clamp-2 ${
+                                    isRunning ? 'font-mono font-medium text-[#1D4ED8]' : 'text-[#475569]'
+                                  }`}
+                                >
+                                  {liveCaption}
+                                </p>
+                              )}
+
+                              {/* Assigned actor row */}
+                              <div className="mt-3 pt-2.5 border-t border-[#F1F5F9] flex items-center justify-between gap-2">
+                                {assigneeMeta ? (
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <ActorAvatar
+                                      actorId={assigneeMeta.id}
+                                      size="xs"
+                                      active={isRunning}
+                                    />
+                                    <span className="text-[12px] font-medium text-[#334155] truncate">
+                                      {assigneeMeta.name}
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <span className="text-[11.5px] text-[#94A3B8]">Unassigned</span>
+                                )}
+
+                                {task.deliverable && (
+                                  <span className="text-[11px] text-[#15803D] font-medium whitespace-nowrap tabular-nums">
+                                    {columnId === 'done'
+                                      ? 'Approved'
+                                      : wordCount > 0
+                                        ? `${wordCount}w draft`
+                                        : 'Draft ready'}
+                                  </span>
                                 )}
                               </div>
-                            </div>
+                            </button>
 
-                            <h3 className="mt-1.5 text-[13.5px] font-semibold text-[#111318] leading-snug group-hover:text-[#1D4ED8] transition-colors line-clamp-2">
-                              {task.title}
-                            </h3>
-
-                            {task.description && (
-                              <p className="mt-1 text-[12px] text-[#64748B] leading-relaxed line-clamp-2">
-                                {task.description}
-                              </p>
+                            {isInterrupted && onResumeWorker && (
+                              <div className="px-3.5 pb-3 -mt-1 flex items-center justify-between gap-2">
+                                <span className="text-[11px] text-[#B45309]">Run disconnected</span>
+                                <button
+                                  type="button"
+                                  onClick={() => onResumeWorker(task)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-[11.5px] font-medium text-[#1D4ED8] bg-[#EFF6FF] hover:bg-[#DBEAFE] rounded-md transition-colors cursor-pointer"
+                                >
+                                  <RotateCcw className="w-3 h-3" />
+                                  Resume
+                                </button>
+                              </div>
                             )}
-
-                            {/* Live execution status */}
-                            {(isRunning || (liveCaption && columnId !== 'backlog')) && (
-                              <p
-                                className={`mt-2.5 text-[11.5px] leading-snug line-clamp-2 ${
-                                  isRunning ? 'font-mono font-medium text-[#1D4ED8]' : 'text-[#475569]'
-                                }`}
-                              >
-                                {liveCaption}
-                              </p>
-                            )}
-
-                            {/* Assigned actor row */}
-                            <div className="mt-3 pt-2.5 border-t border-[#F1F5F9] flex items-center justify-between gap-2">
-                              {assigneeMeta ? (
-                                <div className="flex items-center gap-2 min-w-0">
-                                  <ActorAvatar
-                                    actorId={assigneeMeta.id}
-                                    size="xs"
-                                    active={isRunning}
-                                  />
-                                  <span className="text-[12px] font-medium text-[#334155] truncate">
-                                    {assigneeMeta.name}
-                                  </span>
-                                </div>
-                              ) : (
-                                <span className="text-[11.5px] text-[#94A3B8]">Unassigned</span>
-                              )}
-
-                              {task.deliverable && (
-                                <span className="text-[11px] text-[#15803D] font-medium whitespace-nowrap tabular-nums">
-                                  {columnId === 'done'
-                                    ? 'Approved'
-                                    : wordCount > 0
-                                      ? `${wordCount}w draft`
-                                      : 'Draft ready'}
-                                </span>
-                              )}
-                            </div>
-                          </button>
+                          </div>
                         </motion.div>
                       );
                     })}

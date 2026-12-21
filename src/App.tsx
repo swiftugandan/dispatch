@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   collection,
@@ -11,14 +11,22 @@ import {
 } from 'firebase/firestore';
 import { LogOut, MessageSquare, PanelRightOpen, Plus, Settings } from 'lucide-react';
 import { ActorStage } from './components/ActorStage';
-import { AdminSettingsModal } from './components/AdminSettingsModal';
 import { ChiefDock } from './components/ChiefDock';
 import { KanbanBoard } from './components/KanbanBoard';
 import { LandingPage } from './components/LandingPage';
 import { TaskListView } from './components/TaskListView';
-import { NewTaskModal, TaskInspectorDrawer } from './components/TaskModals';
 import { ToastHost, type ToastItem } from './components/ToastHost';
 import { WorkspaceToolbar, type WorkspaceViewMode } from './components/WorkspaceToolbar';
+
+const AdminSettingsModal = lazy(() =>
+  import('./components/AdminSettingsModal').then((m) => ({ default: m.AdminSettingsModal })),
+);
+const NewTaskModal = lazy(() =>
+  import('./components/TaskModals').then((m) => ({ default: m.NewTaskModal })),
+);
+const TaskInspectorDrawer = lazy(() =>
+  import('./components/TaskModals').then((m) => ({ default: m.TaskInspectorDrawer })),
+);
 import { auth, db, googleProvider, testConnection } from './lib/firebase';
 import { streamSsePost } from './lib/sse';
 import {
@@ -86,6 +94,17 @@ function toBoardTaskDTO(t: StoredTask): BoardTaskDTO {
 
 function nextTaskCode(existing: StoredTask[]): string {
   return generateNextTaskCode(existing);
+}
+
+function isConfigOrAuthError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('gemini_api_key') ||
+    lower.includes('authentication required') ||
+    lower.includes('verified email') ||
+    lower.includes('rate-limited') ||
+    lower.includes('quota')
+  );
 }
 
 function formatToolActionLabel(toolName: string, input: Record<string, unknown> | undefined): string {
@@ -170,7 +189,14 @@ export default function App() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [mobileDockOpen, setMobileDockOpen] = useState(false);
-  const [logRefreshKey, setLogRefreshKey] = useState(0);
+  const [taskLogRefreshMap, setTaskLogRefreshMap] = useState<Record<string, number>>({});
+
+  const bumpTaskLogRefresh = useCallback((taskId: string) => {
+    setTaskLogRefreshMap((prev) => ({
+      ...prev,
+      [taskId]: (prev[taskId] ?? 0) + 1,
+    }));
+  }, []);
 
   // Chief of Staff live streaming state
   const [chiefDraft, setChiefDraft] = useState('');
@@ -497,7 +523,7 @@ export default function App() {
           title: 'Started execution',
           detail: `${ACTOR_ROSTER[actorId].name} picked up ${taskSnapshot.code} via libfx.`,
         });
-        setLogRefreshKey((k) => k + 1);
+        bumpTaskLogRefresh(taskSnapshot.id);
 
         const workerModelOverride = agentOverridesRef.current[actorId]?.model;
         const effectiveWorkerModel: ModelId =
@@ -602,7 +628,7 @@ export default function App() {
                 title: label.slice(0, 120),
                 detail: toolDetail.slice(0, 1000),
               });
-              setLogRefreshKey((k) => k + 1);
+              bumpTaskLogRefresh(taskSnapshot.id);
             } else if (type === 'steered' && typeof event.text === 'string') {
               setLiveCaptions((prev) => ({
                 ...prev,
@@ -614,13 +640,20 @@ export default function App() {
                 title: 'Mid-run steering applied',
                 detail: event.text.slice(0, 1000),
               });
-              setLogRefreshKey((k) => k + 1);
+              bumpTaskLogRefresh(taskSnapshot.id);
             } else if (type === 'deliverable' && typeof event.deliverable === 'string') {
               deliverableCaptured = event.deliverable;
             } else if (type === 'error') {
               hadError = true;
               errorMessage = String(event.message ?? 'Agent run failed.');
             } else if (type === 'done') {
+              if (Array.isArray(event.workspaceFiles)) {
+                for (const fp of event.workspaceFiles) {
+                  if (typeof fp === 'string' && fp.trim()) {
+                    createdFiles.add(fp.trim());
+                  }
+                }
+              }
               const modelName = String(event.model ?? 'gemini-helium');
               const usage = event.usage as
                 | {
@@ -680,22 +713,24 @@ export default function App() {
             title: 'Reported blocker to Elena',
             detail: errorMessage.slice(0, 1000),
           });
-          setLogRefreshKey((k) => k + 1);
+          bumpTaskLogRefresh(taskSnapshot.id);
           pushToast('error', `${ACTOR_ROSTER[actorId].name} paused on ${taskSnapshot.code}.`);
-          enqueueWorkerReport({
-            taskId: taskSnapshot.id,
-            code: taskSnapshot.code,
-            title: taskSnapshot.title,
-            actorId,
-            actorName: ACTOR_ROSTER[actorId].name,
-            actorRole: getEffectiveActorRole(actorId, agentOverridesRef.current),
-            outcome: 'failed',
-            summary: errorMessage.slice(0, 240),
-            deliverablePreview: '',
-            filesCreated: Array.from(createdFiles),
-            errorMessage,
-            revisionCount: taskSnapshot.revisionCount,
-          });
+          if (!isConfigOrAuthError(errorMessage)) {
+            enqueueWorkerReport({
+              taskId: taskSnapshot.id,
+              code: taskSnapshot.code,
+              title: taskSnapshot.title,
+              actorId,
+              actorName: ACTOR_ROSTER[actorId].name,
+              actorRole: getEffectiveActorRole(actorId, agentOverridesRef.current),
+              outcome: 'failed',
+              summary: errorMessage.slice(0, 240),
+              deliverablePreview: '',
+              filesCreated: Array.from(createdFiles),
+              errorMessage,
+              revisionCount: taskSnapshot.revisionCount,
+            });
+          }
         } else {
           const finalDeliverable =
             deliverableCaptured || streamTranscript.slice(0, VALIDATION_LIMITS.deliverableMax);
@@ -728,7 +763,7 @@ export default function App() {
             title: 'Reported back to Elena',
             detail: summaryLine,
           });
-          setLogRefreshKey((k) => k + 1);
+          bumpTaskLogRefresh(taskSnapshot.id);
           enqueueWorkerReport({
             taskId: taskSnapshot.id,
             code: taskSnapshot.code,
@@ -755,7 +790,7 @@ export default function App() {
             title: 'Stopped by owner',
             detail: `Paused live execution on ${taskSnapshot.code}.`,
           }).catch(() => {});
-          setLogRefreshKey((k) => k + 1);
+          bumpTaskLogRefresh(taskSnapshot.id);
         } else {
           const msg = err instanceof Error ? err.message : String(err);
           await updateTaskProgress(uid, taskSnapshot.id, {
@@ -768,21 +803,24 @@ export default function App() {
             title: 'Run error',
             detail: msg,
           }).catch(() => {});
+          bumpTaskLogRefresh(taskSnapshot.id);
           pushToast('error', `${ACTOR_ROSTER[actorId].name} hit an error on ${taskSnapshot.code}.`);
-          enqueueWorkerReport({
-            taskId: taskSnapshot.id,
-            code: taskSnapshot.code,
-            title: taskSnapshot.title,
-            actorId,
-            actorName: ACTOR_ROSTER[actorId].name,
-            actorRole: getEffectiveActorRole(actorId, agentOverridesRef.current),
-            outcome: 'failed',
-            summary: msg.slice(0, 240),
-            deliverablePreview: '',
-            filesCreated: Array.from(createdFiles),
-            errorMessage: msg,
-            revisionCount: taskSnapshot.revisionCount,
-          });
+          if (!isConfigOrAuthError(msg)) {
+            enqueueWorkerReport({
+              taskId: taskSnapshot.id,
+              code: taskSnapshot.code,
+              title: taskSnapshot.title,
+              actorId,
+              actorName: ACTOR_ROSTER[actorId].name,
+              actorRole: getEffectiveActorRole(actorId, agentOverridesRef.current),
+              outcome: 'failed',
+              summary: msg.slice(0, 240),
+              deliverablePreview: '',
+              filesCreated: Array.from(createdFiles),
+              errorMessage: msg,
+              revisionCount: taskSnapshot.revisionCount,
+            });
+          }
         }
       } finally {
         if (activeWorkersRef.current.get(taskSnapshot.id) === abortController) {
@@ -795,7 +833,17 @@ export default function App() {
         });
       }
     },
-    [uid, user, enqueueWorkerReport, pushToast],
+    [uid, user, enqueueWorkerReport, pushToast, bumpTaskLogRefresh],
+  );
+
+  const handleResumeWorker = useCallback(
+    (task: StoredTask) => {
+      if (task.assigneeId === 'none') return;
+      if (activeWorkersRef.current.has(task.id)) return;
+      pushToast('info', `Resuming ${ACTOR_ROSTER[task.assigneeId].name} on ${task.code}…`);
+      void dispatchWorkerAgent(toBoardTaskDTO(task), task.assigneeId);
+    },
+    [dispatchWorkerAgent, pushToast],
   );
 
   const handleStopWorker = useCallback(
@@ -864,6 +912,29 @@ export default function App() {
           user.getIdToken(),
         ]);
         const currentSnapshot = tasksRef.current.map(toBoardTaskDTO);
+        const turnTasksById = new Map<string, BoardTaskDTO>();
+        const turnTasksByCode = new Map<string, BoardTaskDTO>();
+        const upsertTurnTask = (dto: BoardTaskDTO) => {
+          turnTasksById.set(dto.id, dto);
+          turnTasksByCode.set(dto.code, dto);
+        };
+        const findTurnTask = (ref: string): BoardTaskDTO | undefined => {
+          const resolvedId = tempIdToRealId.get(ref) ?? ref;
+          const fromMap = turnTasksById.get(resolvedId) ?? turnTasksByCode.get(resolvedId);
+          if (fromMap) return fromMap;
+          const fromLive = tasksRef.current.find(
+            (t) => t.id === resolvedId || t.code === resolvedId,
+          );
+          if (fromLive) {
+            const dto = toBoardTaskDTO(fromLive);
+            upsertTurnTask(dto);
+            return dto;
+          }
+          return undefined;
+        };
+        for (const dto of currentSnapshot) {
+          upsertTurnTask(dto);
+        }
 
         await streamSsePost(
           '/api/chief/chat',
@@ -903,6 +974,13 @@ export default function App() {
             } else if (type === 'mutation' && event.mutation) {
               const m = event.mutation as ChiefBoardMutation;
               if (m.type === 'create_task') {
+                const liveStatus =
+                  m.assigneeId === 'none'
+                    ? 'Queued in backlog'
+                    : m.dispatchImmediately
+                      ? `${ACTOR_ROSTER[m.assigneeId].name} starting…`
+                      : `Assigned to ${ACTOR_ROSTER[m.assigneeId].name}`;
+                const nextOrder = turnTasksById.size + 1;
                 const newId = await createTaskDoc(uid, {
                   code: m.code,
                   title: m.title,
@@ -911,14 +989,25 @@ export default function App() {
                   column: m.column,
                   assigneeId: m.assigneeId,
                   chiefNotes: m.chiefNotes,
-                  liveStatus:
-                    m.assigneeId === 'none'
-                      ? 'Queued in backlog'
-                      : m.dispatchImmediately
-                        ? `${ACTOR_ROSTER[m.assigneeId].name} starting…`
-                        : `Assigned to ${ACTOR_ROSTER[m.assigneeId].name}`,
+                  liveStatus,
+                  order: nextOrder,
                 });
                 tempIdToRealId.set(m.tempId, newId);
+                const createdDto: BoardTaskDTO = {
+                  id: newId,
+                  code: m.code,
+                  title: m.title,
+                  description: m.description,
+                  column: m.column,
+                  priority: m.priority,
+                  assigneeId: m.assigneeId,
+                  liveStatus,
+                  deliverable: '',
+                  chiefNotes: m.chiefNotes,
+                  revisionCount: 0,
+                  order: nextOrder,
+                };
+                upsertTurnTask(createdDto);
                 await appendTaskLog(uid, newId, {
                   actorId: 'elena',
                   kind: 'assignment',
@@ -928,28 +1017,15 @@ export default function App() {
                       : `Created & assigned to ${ACTOR_ROSTER[m.assigneeId].name}`,
                   detail: m.chiefNotes || m.description,
                 });
+                bumpTaskLogRefresh(newId);
                 if (m.dispatchImmediately && m.assigneeId !== 'none') {
                   toDispatch.push({
                     actorId: m.assigneeId,
-                    task: {
-                      id: newId,
-                      code: m.code,
-                      title: m.title,
-                      description: m.description,
-                      column: 'in_progress',
-                      priority: m.priority,
-                      assigneeId: m.assigneeId,
-                      liveStatus: `${ACTOR_ROSTER[m.assigneeId].name} starting…`,
-                      deliverable: '',
-                      chiefNotes: m.chiefNotes,
-                      revisionCount: 0,
-                      order: currentSnapshot.length + 1,
-                    },
+                    task: { ...createdDto, column: 'in_progress' },
                   });
                 }
               } else if (m.type === 'assign_task') {
-                const realId = tempIdToRealId.get(m.taskId) ?? m.taskId;
-                const existing = tasksRef.current.find((t) => t.id === realId || t.code === realId);
+                const existing = findTurnTask(m.taskId);
                 if (existing) {
                   await updateTaskAssignment(uid, existing.id, {
                     column: m.column,
@@ -957,39 +1033,51 @@ export default function App() {
                     chiefNotes: m.chiefNotes,
                     liveStatus: m.liveStatus,
                   });
+                  const updatedDto: BoardTaskDTO = {
+                    ...existing,
+                    column: m.column,
+                    assigneeId: m.assigneeId,
+                    chiefNotes: m.chiefNotes,
+                    liveStatus: m.liveStatus,
+                  };
+                  upsertTurnTask(updatedDto);
                   await appendTaskLog(uid, existing.id, {
                     actorId: 'elena',
                     kind: 'assignment',
                     title: `Assigned to ${ACTOR_ROSTER[m.assigneeId].name}`,
                     detail: m.chiefNotes,
                   });
+                  bumpTaskLogRefresh(existing.id);
                   if (m.dispatchImmediately) {
                     toDispatch.push({
                       actorId: m.assigneeId,
                       task: {
-                        ...toBoardTaskDTO(existing),
+                        ...updatedDto,
                         column: 'in_progress',
-                        assigneeId: m.assigneeId,
-                        chiefNotes: m.chiefNotes,
                       },
                     });
                   }
                 }
               } else if (m.type === 'move_task') {
-                const realId = tempIdToRealId.get(m.taskId) ?? m.taskId;
-                const existing = tasksRef.current.find((t) => t.id === realId || t.code === realId);
+                const existing = findTurnTask(m.taskId);
                 if (existing) {
                   await moveTaskColumn(uid, existing.id, m.column, m.liveStatus, existing.order);
+                  upsertTurnTask({
+                    ...existing,
+                    column: m.column,
+                    liveStatus: m.liveStatus,
+                    chiefNotes: m.chiefNotes ?? existing.chiefNotes,
+                  });
                   await appendTaskLog(uid, existing.id, {
                     actorId: 'elena',
                     kind: 'status',
                     title: `Moved to ${m.column.replace(/_/g, ' ')}`,
                     detail: m.chiefNotes ?? m.liveStatus,
                   });
+                  bumpTaskLogRefresh(existing.id);
                 }
               } else if (m.type === 'review_task') {
-                const realId = tempIdToRealId.get(m.taskId) ?? m.taskId;
-                const existing = tasksRef.current.find((t) => t.id === realId || t.code === realId);
+                const existing = findTurnTask(m.taskId);
                 if (existing) {
                   const targetActor: WorkerActorId =
                     m.assigneeId ?? (existing.assigneeId !== 'none' ? existing.assigneeId : 'devon');
@@ -1005,40 +1093,48 @@ export default function App() {
                         : isAutoReport
                           ? 'in_review'
                           : 'assigned';
+                  const nextRevCount =
+                    m.verdict === 'revise' ? existing.revisionCount + 1 : existing.revisionCount;
+                  const nextLiveStatus =
+                    m.verdict === 'approve'
+                      ? 'Approved by Elena'
+                      : shouldRedispatch
+                        ? 'Revision dispatched by Elena'
+                        : 'Revision notes from Elena';
                   await updateTaskAssignment(uid, existing.id, {
                     column: nextCol,
                     assigneeId: m.verdict === 'approve' ? existing.assigneeId : targetActor,
                     chiefNotes: m.chiefNotes,
-                    liveStatus:
-                      m.verdict === 'approve'
-                        ? 'Approved by Elena'
-                        : shouldRedispatch
-                          ? 'Revision dispatched by Elena'
-                          : 'Revision notes from Elena',
-                    revisionCount:
-                      m.verdict === 'revise' ? existing.revisionCount + 1 : existing.revisionCount,
+                    liveStatus: nextLiveStatus,
+                    revisionCount: nextRevCount,
                   });
+                  const updatedDto: BoardTaskDTO = {
+                    ...existing,
+                    column: nextCol,
+                    assigneeId: m.verdict === 'approve' ? existing.assigneeId : targetActor,
+                    chiefNotes: m.chiefNotes,
+                    liveStatus: nextLiveStatus,
+                    revisionCount: nextRevCount,
+                  };
+                  upsertTurnTask(updatedDto);
                   await appendTaskLog(uid, existing.id, {
                     actorId: 'elena',
                     kind: 'review',
                     title: m.verdict === 'approve' ? 'Approved to Done' : 'Requested revision',
                     detail: m.chiefNotes,
                   });
+                  bumpTaskLogRefresh(existing.id);
                   if (m.verdict === 'revise' && shouldRedispatch) {
                     toDispatch.push({
                       actorId: targetActor,
                       task: {
-                        ...toBoardTaskDTO(existing),
+                        ...updatedDto,
                         column: 'in_progress',
-                        assigneeId: targetActor,
-                        chiefNotes: m.chiefNotes,
-                        revisionCount: existing.revisionCount + 1,
                       },
                     });
                   }
                 }
               }
-              setLogRefreshKey((k) => k + 1);
             } else if (type === 'error') {
               hadError = true;
               errMsg = String(event.message ?? 'Chief of Staff request failed.');
@@ -1228,22 +1324,28 @@ export default function App() {
     const existing = tasksRef.current.find((t) => t.id === taskId);
     if (!existing || existing.column === targetColumn) return;
     const targetOrder = tasksRef.current.filter((t) => t.column === targetColumn).length + 1;
+    const nextStatus = `Moved to ${COLUMN_LABELS[targetColumn]}`;
+    const prevTasks = tasksRef.current;
+
+    // Optimistic update for instantaneous drag-and-drop & keyboard lane moves
+    setTasks((prev) =>
+      prev.map((t) =>
+        t.id === taskId
+          ? { ...t, column: targetColumn, order: targetOrder, liveStatus: nextStatus }
+          : t,
+      ),
+    );
     try {
-      await moveTaskColumn(
-        uid,
-        taskId,
-        targetColumn,
-        `Moved to ${COLUMN_LABELS[targetColumn]}`,
-        targetOrder,
-      );
+      await moveTaskColumn(uid, taskId, targetColumn, nextStatus, targetOrder);
       await appendTaskLog(uid, taskId, {
         actorId: 'elena',
         kind: 'status',
-        title: `Moved to ${COLUMN_LABELS[targetColumn]}`,
+        title: nextStatus,
         detail: `Card moved manually from ${COLUMN_LABELS[existing.column]}.`,
       }).catch(() => {});
-      setLogRefreshKey((k) => k + 1);
+      bumpTaskLogRefresh(taskId);
     } catch (err) {
+      setTasks(prevTasks);
       pushToast('error', err instanceof Error ? err.message : 'Could not move card.');
     }
   };
@@ -1255,7 +1357,7 @@ export default function App() {
     if (!uid) return;
     try {
       await updateTaskDetails(uid, taskId, updates);
-      setLogRefreshKey((k) => k + 1);
+      bumpTaskLogRefresh(taskId);
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Could not save card changes.');
       throw err;
@@ -1518,6 +1620,7 @@ export default function App() {
                 handleAskElenaAboutTask(`Please steer ${task.code} (${task.title}): `)
               }
               onStopWorker={handleStopWorker}
+              onResumeWorker={handleResumeWorker}
             />
           ) : (
             <TaskListView
@@ -1620,143 +1723,156 @@ export default function App() {
       </div>
 
       {/* Add Backlog Task Modal */}
-      <NewTaskModal
-        open={newTaskOpen}
-        defaultPriority={workspaceSettings.defaultPriority}
-        onClose={() => setNewTaskOpen(false)}
-        onSubmit={handleAddBacklogTask}
-      />
+      {newTaskOpen && (
+        <Suspense fallback={null}>
+          <NewTaskModal
+            open={newTaskOpen}
+            defaultPriority={workspaceSettings.defaultPriority}
+            onClose={() => setNewTaskOpen(false)}
+            onSubmit={handleAddBacklogTask}
+          />
+        </Suspense>
+      )}
 
       {/* Admin Settings Modal */}
-      <AdminSettingsModal
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        userEmail={user.email}
-        userId={user.uid}
-        userEmailVerified={user.emailVerified}
-        displayName={profile?.displayName || user.displayName || 'Workspace Owner'}
-        settings={workspaceSettings}
-        agentOverrides={agentOverrides}
-        taskCount={tasks.length}
-        doneCount={tasks.filter((t) => t.column === 'done').length}
-        messageCount={messages.length}
-        getIdToken={handleGetIdToken}
-        onSaveSettings={async (nextDisplayName, nextSettings) => {
-          await saveWorkspaceSettings(user.uid, nextSettings);
-          if (nextDisplayName !== (profile?.displayName || '')) {
-            await updateProfileDisplayName(user.uid, nextDisplayName);
-            setProfile((prev) => (prev ? { ...prev, displayName: nextDisplayName } : prev));
-          }
-          setWorkspaceSettings(nextSettings);
-        }}
-        onSaveAgentOverride={async (override) => {
-          await saveAgentOverride(user.uid, override);
-          setAgentOverrides((prev) => ({ ...prev, [override.actorId]: override }));
-        }}
-        onResetAgentOverride={async (actorId) => {
-          await deleteAgentOverride(user.uid, actorId);
-          setAgentOverrides((prev) => {
-            const next = { ...prev };
-            delete next[actorId];
-            return next;
-          });
-        }}
-        onResetConversation={async () => {
-          await clearChiefConversation(user.uid);
-          lastBoardHashRef.current = '';
-          lastDateKeyRef.current = '';
-        }}
-        onClearDoneTasks={async () => {
-          const doneTasks = tasks.filter((t) => t.column === 'done');
-          const token = await user.getIdToken();
-          for (const doneTask of doneTasks) {
-            await deleteTaskDoc(user.uid, doneTask.id);
-            try {
-              await fetch(`/api/workspace/${encodeURIComponent(doneTask.id)}`, {
-                method: 'DELETE',
-                headers: { Authorization: `Bearer ${token}` },
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <AdminSettingsModal
+            open={settingsOpen}
+            onClose={() => setSettingsOpen(false)}
+            userEmail={user.email}
+            userId={user.uid}
+            userEmailVerified={user.emailVerified}
+            displayName={profile?.displayName || user.displayName || 'Workspace Owner'}
+            settings={workspaceSettings}
+            agentOverrides={agentOverrides}
+            taskCount={tasks.length}
+            doneCount={tasks.filter((t) => t.column === 'done').length}
+            messageCount={messages.length}
+            getIdToken={handleGetIdToken}
+            onSaveSettings={async (nextDisplayName, nextSettings) => {
+              await saveWorkspaceSettings(user.uid, nextSettings);
+              if (nextDisplayName !== (profile?.displayName || '')) {
+                await updateProfileDisplayName(user.uid, nextDisplayName);
+                setProfile((prev) => (prev ? { ...prev, displayName: nextDisplayName } : prev));
+              }
+              setWorkspaceSettings(nextSettings);
+            }}
+            onSaveAgentOverride={async (override) => {
+              await saveAgentOverride(user.uid, override);
+              setAgentOverrides((prev) => ({ ...prev, [override.actorId]: override }));
+            }}
+            onResetAgentOverride={async (actorId) => {
+              await deleteAgentOverride(user.uid, actorId);
+              setAgentOverrides((prev) => {
+                const next = { ...prev };
+                delete next[actorId];
+                return next;
               });
-            } catch {
-              // best-effort cleanup of temp sandbox folder
-            }
-          }
-        }}
-        onSeedBoard={async () => {
-          await seedSampleBoard(user.uid);
-        }}
-        onExportWorkspace={() => {
-          const payload = {
-            exportedAt: new Date().toISOString(),
-            workspace: profile?.displayName || user.displayName || 'Dispatch',
-            settings: workspaceSettings,
-            agentOverrides,
-            tasks: tasks.map(toBoardTaskDTO),
-            messages: messages.map((m) => ({
-              role: m.role,
-              content: m.content,
-              actions: m.actions,
-            })),
-          };
-          const blob = new Blob([JSON.stringify(payload, null, 2)], {
-            type: 'application/json',
-          });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = `dispatch-workspace-${new Date().toISOString().slice(0, 10)}.json`;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          URL.revokeObjectURL(url);
-          pushToast('success', 'Workspace exported.');
-        }}
-      />
+            }}
+            onResetConversation={async () => {
+              await clearChiefConversation(user.uid);
+              lastBoardHashRef.current = '';
+              lastDateKeyRef.current = '';
+            }}
+            onClearDoneTasks={async () => {
+              const doneTasks = tasks.filter((t) => t.column === 'done');
+              const token = await user.getIdToken();
+              for (const doneTask of doneTasks) {
+                await deleteTaskDoc(user.uid, doneTask.id);
+                try {
+                  await fetch(`/api/workspace/${encodeURIComponent(doneTask.id)}`, {
+                    method: 'DELETE',
+                    headers: { Authorization: `Bearer ${token}` },
+                  });
+                } catch {
+                  // best-effort cleanup of temp sandbox folder
+                }
+              }
+            }}
+            onSeedBoard={async () => {
+              await seedSampleBoard(user.uid);
+            }}
+            onExportWorkspace={() => {
+              const payload = {
+                exportedAt: new Date().toISOString(),
+                workspace: profile?.displayName || user.displayName || 'Dispatch',
+                settings: workspaceSettings,
+                agentOverrides,
+                tasks: tasks.map(toBoardTaskDTO),
+                messages: messages.map((m) => ({
+                  role: m.role,
+                  content: m.content,
+                  actions: m.actions,
+                })),
+              };
+              const blob = new Blob([JSON.stringify(payload, null, 2)], {
+                type: 'application/json',
+              });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `dispatch-workspace-${new Date().toISOString().slice(0, 10)}.json`;
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              URL.revokeObjectURL(url);
+              pushToast('success', 'Workspace exported.');
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Task & Actor Deliverable Inspector */}
-      <TaskInspectorDrawer
-        task={selectedTask}
-        userId={user.uid}
-        getIdToken={handleGetIdToken}
-        isRunning={selectedTask ? Boolean(activeWorkerTaskIds[selectedTask.id]) : false}
-        liveStreamText={selectedTask ? liveTranscripts[selectedTask.id] ?? '' : ''}
-        activeWorkerId={selectedTask ? activeWorkerTaskIds[selectedTask.id] : undefined}
-        logRefreshKey={logRefreshKey}
-        hasPrev={selectedIndex > 0}
-        hasNext={selectedIndex >= 0 && selectedIndex < orderedNavTasks.length - 1}
-        onSelectPrev={() => {
-          if (selectedIndex > 0) {
-            setSelectedTaskId(orderedNavTasks[selectedIndex - 1].id);
-          }
-        }}
-        onSelectNext={() => {
-          if (selectedIndex >= 0 && selectedIndex < orderedNavTasks.length - 1) {
-            setSelectedTaskId(orderedNavTasks[selectedIndex + 1].id);
-          }
-        }}
-        onClose={() => setSelectedTaskId(null)}
-        onAskElena={handleAskElenaAboutTask}
-        onMoveTask={handleMoveTask}
-        onUpdateDetails={handleUpdateTaskDetails}
-        onStopWorker={handleStopWorker}
-        onDelete={async (taskId) => {
-          try {
-            await deleteTaskDoc(user.uid, taskId);
-            try {
-              const token = await user.getIdToken();
-              await fetch(`/api/workspace/${encodeURIComponent(taskId)}`, {
-                method: 'DELETE',
-                headers: { Authorization: `Bearer ${token}` },
-              });
-            } catch {
-              // workspace cleanup best-effort
-            }
-            pushToast('success', 'Card deleted.');
-          } catch (err) {
-            pushToast('error', err instanceof Error ? err.message : 'Could not delete card.');
-            throw err;
-          }
-        }}
-      />
+      {selectedTask && (
+        <Suspense fallback={null}>
+          <TaskInspectorDrawer
+            task={selectedTask}
+            userId={user.uid}
+            getIdToken={handleGetIdToken}
+            isRunning={Boolean(activeWorkerTaskIds[selectedTask.id])}
+            liveStreamText={liveTranscripts[selectedTask.id] ?? ''}
+            activeWorkerId={activeWorkerTaskIds[selectedTask.id]}
+            logRefreshKey={taskLogRefreshMap[selectedTask.id] ?? 0}
+            hasPrev={selectedIndex > 0}
+            hasNext={selectedIndex >= 0 && selectedIndex < orderedNavTasks.length - 1}
+            onSelectPrev={() => {
+              if (selectedIndex > 0) {
+                setSelectedTaskId(orderedNavTasks[selectedIndex - 1].id);
+              }
+            }}
+            onSelectNext={() => {
+              if (selectedIndex >= 0 && selectedIndex < orderedNavTasks.length - 1) {
+                setSelectedTaskId(orderedNavTasks[selectedIndex + 1].id);
+              }
+            }}
+            onClose={() => setSelectedTaskId(null)}
+            onAskElena={handleAskElenaAboutTask}
+            onMoveTask={handleMoveTask}
+            onUpdateDetails={handleUpdateTaskDetails}
+            onStopWorker={handleStopWorker}
+            onResumeWorker={handleResumeWorker}
+            onDelete={async (taskId) => {
+              try {
+                await deleteTaskDoc(user.uid, taskId);
+                try {
+                  const token = await user.getIdToken();
+                  await fetch(`/api/workspace/${encodeURIComponent(taskId)}`, {
+                    method: 'DELETE',
+                    headers: { Authorization: `Bearer ${token}` },
+                  });
+                } catch {
+                  // workspace cleanup best-effort
+                }
+                pushToast('success', 'Card deleted.');
+              } catch (err) {
+                pushToast('error', err instanceof Error ? err.message : 'Could not delete card.');
+                throw err;
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       <ToastHost toasts={toasts} onDismiss={dismissToast} />
     </div>
