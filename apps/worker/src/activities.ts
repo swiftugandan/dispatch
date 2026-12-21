@@ -3,6 +3,7 @@ import { createFxEngine } from 'libfx/node';
 import {
   ACTOR_ROSTER,
   VALIDATION_LIMITS,
+  describeRunEventForLog,
   type BoardTaskDTO,
   type SpecialistStepInput,
   type SpecialistStepOutput,
@@ -115,6 +116,14 @@ export function createAgentActivities(deps: AgentActivityDeps) {
 
           const emit = async (payload: Record<string, unknown>) => {
             await deps.coord.appendRunEvent(runId, payload).catch(() => {});
+            // Persist the activity log here, not in the browser, so it stays complete when no
+            // tab is attached to the run.
+            const entry = describeRunEventForLog(actorId, payload);
+            if (entry) {
+              await deps.db.appendTaskLog(ownerId, taskId, entry).catch((logErr) => {
+                log.warn('task_log_append_failed', { error: logErr });
+              });
+            }
           };
 
           const abortController = new AbortController();

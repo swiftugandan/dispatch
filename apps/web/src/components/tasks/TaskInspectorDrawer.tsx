@@ -187,27 +187,43 @@ export function TaskInspectorDrawer({
     return () => window.removeEventListener('keydown', onKey);
   }, [task, onClose, hasPrev, hasNext, onSelectPrev, onSelectNext]);
 
+  // While a run is active the worker appends to the activity log on its own, so poll for new
+  // entries. Polled refreshes are silent: they keep the current list on failure.
+  const [logsPollTick, setLogsPollTick] = useState(0);
+  const silentLogsRefreshRef = useRef(false);
+  useEffect(() => {
+    if (!isRunning || !activeTaskId) return;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      silentLogsRefreshRef.current = true;
+      setLogsPollTick((n) => n + 1);
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [isRunning, activeTaskId]);
+
   useEffect(() => {
     if (!activeTaskId) {
       setLogs([]);
       return;
     }
     let cancelled = false;
-    setLoadingLogs(true);
+    const silent = silentLogsRefreshRef.current;
+    silentLogsRefreshRef.current = false;
+    if (!silent) setLoadingLogs(true);
     loadTaskLogs(userId, activeTaskId)
       .then((rows) => {
         if (!cancelled) setLogs(rows);
       })
       .catch(() => {
-        if (!cancelled) setLogs([]);
+        if (!cancelled && !silent) setLogs([]);
       })
       .finally(() => {
-        if (!cancelled) setLoadingLogs(false);
+        if (!cancelled && !silent) setLoadingLogs(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [activeTaskId, userId, logRefreshKey]);
+  }, [activeTaskId, userId, logRefreshKey, logsPollTick]);
 
   if (!task) return null;
 
