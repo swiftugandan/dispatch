@@ -117,7 +117,7 @@ export async function closeLocalLlmProxy(): Promise<void> {
   await new Promise<void>((resolve) => srv.close(() => resolve()));
 }
 
-const OPENAI_REASONING_MODEL_RE = /^(gpt-5|o\d)/i;
+const OPENAI_REASONING_MODEL_RE = /^(?:[\w.-]+\/)?(gpt-5|o\d)/i;
 
 /**
  * OpenAI's GPT-5 and o-series chat models (including Azure OpenAI deployments of them) reject
@@ -173,7 +173,8 @@ function dropEmptyOpenAiStreamEvents(resp: Response): Response {
   const filtered = resp.body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
-        buffer += decoder.decode(chunk, { stream: true }).replace(/\r\n/g, '\n');
+        // A CRLF pair can straddle two chunks, so normalise after appending to the buffer.
+        buffer = (buffer + decoder.decode(chunk, { stream: true })).replace(/\r\n/g, '\n');
         let boundary = buffer.indexOf('\n\n');
         while (boundary !== -1) {
           emit(controller, buffer.slice(0, boundary));
@@ -186,11 +187,11 @@ function dropEmptyOpenAiStreamEvents(resp: Response): Response {
       },
     }),
   );
-  return new Response(filtered, {
-    status: resp.status,
-    statusText: resp.statusText,
-    headers: resp.headers,
-  });
+  // The re-encoded body no longer matches the upstream length or encoding.
+  const headers = new Headers(resp.headers);
+  headers.delete('content-length');
+  headers.delete('content-encoding');
+  return new Response(filtered, { status: resp.status, statusText: resp.statusText, headers });
 }
 
 export function createDispatchFetch(

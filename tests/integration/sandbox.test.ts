@@ -84,9 +84,12 @@ describe('agent sandboxes run real programs', () => {
       const first = await sandbox.openSession('owner', 'one');
       const second = await sandbox.openSession('owner', 'two');
       try {
-        await first.runCommand('sh', ['-c', 'echo leaked > /usr/local/leak.txt']).catch(() => null);
-        const seen = await second.runCommand('ls', ['/usr/local']).catch(() => null);
-        assert.ok(!seen || !seen.stdout.includes('leak.txt'));
+        const write = await first.runCommand('sh', ['-c', 'echo leaked > /usr/local/leak.txt && ls /usr/local']);
+        assert.equal(write.exitCode, 0, write.stderr);
+        assert.ok(write.stdout.includes('leak.txt'), 'the write is visible inside its own session');
+        const seen = await second.runCommand('ls', ['/usr/local']);
+        assert.equal(seen.exitCode, 0, seen.stderr);
+        assert.ok(!seen.stdout.includes('leak.txt'), 'the other session must not see it');
       } finally {
         await first.dispose();
         await second.dispose();

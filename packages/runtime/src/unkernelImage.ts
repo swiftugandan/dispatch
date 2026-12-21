@@ -27,10 +27,17 @@ function materializeDataDisk(uk: typeof import('unkernel/node'), archive: string
   if (!ready) {
     ready = (async () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatch-sandbox-image-'));
-      const target = path.join(dir, 'data.img');
-      await uk.createImageFromKwsparse(target, fs.readFileSync(archive));
-      return target;
+      try {
+        const target = path.join(dir, 'data.img');
+        await uk.createImageFromKwsparse(target, fs.readFileSync(archive));
+        return target;
+      } catch (err) {
+        fs.rmSync(dir, { recursive: true, force: true });
+        throw err;
+      }
     })();
+    // A failed unpack must not poison later sessions; let the next one retry.
+    ready.catch(() => materialized.delete(archive));
     materialized.set(archive, ready);
   }
   return ready;
