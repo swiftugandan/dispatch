@@ -53,6 +53,7 @@ type FilterMode = 'all' | 'active' | 'attention';
 
 interface LiveDiscoveredExtra {
   rawDescription: string;
+  previousDescription?: string;
   inputSchema: Record<string, unknown>;
   driftedFromPin: boolean;
   previousHash?: string;
@@ -354,10 +355,14 @@ export function McpConnectorsPanel({
       const token = await getIdToken();
       const result: McpDiscoverResponse = await discoverMcpConnectorTools(token, targetDraft);
       setLastLatencyMs(result.latencyMs);
+      const prevDescByName = new Map(
+        targetDraft.discoveredTools.map((t) => [t.name, t.description]),
+      );
       const extras: Record<string, LiveDiscoveredExtra> = {};
       const compactTools = result.tools.map((t) => {
         extras[t.name] = {
           rawDescription: t.rawDescription,
+          previousDescription: prevDescByName.get(t.name),
           inputSchema: t.inputSchema,
           driftedFromPin: t.driftedFromPin,
           previousHash: t.previousHash,
@@ -374,13 +379,14 @@ export function McpConnectorsPanel({
       setLiveExtras(extras);
 
       // Fail-closed: keep only previously allowlisted tools that still exist & have NOT drifted.
-      // Auto-select read-only tools ONLY on a brand-new connector's very first discovery if none are selected yet.
+      // Auto-select read-only tools ONLY on a connector's very first discovery if none are selected yet.
       const driftedNames = new Set(result.tools.filter((t) => t.driftedFromPin).map((t) => t.name));
       const existingAllowed = targetDraft.allowedTools.filter(
         (name) => compactTools.some((t) => t.name === name) && !driftedNames.has(name),
       );
+      const isFirstDiscovery = !targetDraft.lastDiscoveredAt;
       const nextAllowed =
-        targetDraft.lastDiscoveredAt === null && existingAllowed.length === 0
+        isFirstDiscovery && existingAllowed.length === 0
           ? compactTools.filter((t) => t.riskClass === 'read').map((t) => t.name)
           : existingAllowed;
 
@@ -442,6 +448,7 @@ export function McpConnectorsPanel({
         oauthClientSecret: oauthClientSecretInput.trim() || undefined,
         oauthScope: draft.oauthScope.trim() || undefined,
         extraScopes,
+        oauthRegistrationMode: draft.oauthRegistrationMode,
       });
 
       const updatedDraft: McpConnectorDTO = {
@@ -585,8 +592,25 @@ export function McpConnectorsPanel({
       if (!q) return true;
       return t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q);
     });
-    const activeToolBudgetWarning =
-      draft.allowedTools.length > MCP_VALIDATION_LIMITS.softActiveToolBudgetPerAgent;
+    // Cross-connector per-agent tool budget advisory (soft limit: 25 active external tools per agent)
+    const effectiveConnectors = [
+      ...connectors.filter((c) => c.id !== draft.id),
+      draft,
+    ].filter((c) => c.enabled);
+    const overBudgetActors: Array<{ name: string; total: number }> = [];
+    const targetActors: ActorId[] =
+      draft.agentScopeMode === 'all' ? ALL_ACTORS : draft.scopedActors;
+    for (const actorId of targetActors) {
+      const totalForActor = effectiveConnectors.reduce((sum, c) => {
+        const applies = c.agentScopeMode === 'all' || c.scopedActors.includes(actorId);
+        return applies ? sum + c.allowedTools.length : sum;
+      }, 0);
+      if (totalForActor > MCP_VALIDATION_LIMITS.softActiveToolBudgetPerAgent) {
+        overBudgetActors.push({ name: ACTOR_ROSTER[actorId].name, total: totalForActor });
+      }
+    }
+    const maxOverBudgetCount = overBudgetActors.reduce((m, a) => Math.max(m, a.total), 0);
+    const activeToolBudgetWarning = overBudgetActors.length > 0;
 
     return (
       <div>
@@ -875,7 +899,13 @@ export function McpConnectorsPanel({
                       value={draft.oauthClientId}
                       onChange={(e) =>
                         setDraft((prev) =>
-                          prev ? { ...prev, oauthClientId: e.target.value } : prev,
+                          prev
+                            ? {
+                                ...prev,
+                                oauthClientId: e.target.value,
+                                oauthRegistrationMode: e.target.value.trim() ? 'manual' : 'none',
+                              }
+                            : prev,
                         )
                       }
                       className="w-full px-2.5 py-1.5 text-[12.5px] font-mono bg-white border border-[#D1D5DB] rounded-sm focus:outline-none focus:border-[#1D4ED8]"
@@ -1085,9 +1115,10 @@ export function McpConnectorsPanel({
             <div className="mt-3 flex items-start gap-2 rounded-md border border-[#D97706]/40 bg-[#FFFBEB] px-3 py-2 text-[12px] text-[#92400E]">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>
-                {draft.allowedTools.length} tools allowlisted. Keeping active external tools under{' '}
-                {MCP_VALIDATION_LIMITS.softActiveToolBudgetPerAgent} per agent preserves crisp tool
-                selection accuracy and lower latency.
+                {overBudgetActors.map((a) => `${a.name} (${a.total})`).join(', ')} will have up to{' '}
+                {maxOverBudgetCount} active external tools across enabled connectors. Keeping active
+                MCP tools under {MCP_VALIDATION_LIMITS.softActiveToolBudgetPerAgent} per agent
+                preserves crisp tool selection accuracy and lower latency.
               </span>
             </div>
           )}
@@ -1200,17 +1231,37 @@ export function McpConnectorsPanel({
 
                       {expanded && (
                         <div className="mt-2 ml-6 rounded border border-[#E2E5E9] bg-[#F9FAFB] p-2.5 text-[11.5px] space-y-1.5">
-                          <div>
-                            <span className="font-medium text-[#374151]">Verbatim description: </span>
-                            <span className="text-[#111318] whitespace-pre-wrap">
-                              {extra?.rawDescription || tool.description || '(none)'}
-                            </span>
-                          </div>
+                          {drifted && extra?.previousDescription !== undefined && extra.previousDescription !== (extra.rawDescription || tool.description) ? (
+                            <div className="space-y-1.5 rounded border border-[#D97706]/35 bg-[#FFFBEB]/70 p-2">
+                              <div className="font-medium text-[#92400E]">
+                                Schema drift detected — review changes before re-pinning
+                              </div>
+                              <div>
+                                <div className="text-[11px] font-medium text-[#6B7280]">Previous approved description</div>
+                                <div className="text-[#4B5563] line-through whitespace-pre-wrap">
+                                  {extra.previousDescription || '(none)'}
+                                </div>
+                              </div>
+                              <div>
+                                <div className="text-[11px] font-medium text-[#92400E]">New remote description</div>
+                                <div className="text-[#111318] whitespace-pre-wrap">
+                                  {extra.rawDescription || tool.description || '(none)'}
+                                </div>
+                              </div>
+                            </div>
+                          ) : (
+                            <div>
+                              <span className="font-medium text-[#374151]">Verbatim description: </span>
+                              <span className="text-[#111318] whitespace-pre-wrap">
+                                {extra?.rawDescription || tool.description || '(none)'}
+                              </span>
+                            </div>
+                          )}
                           <div className="font-mono text-[#6B7280]">
                             SHA-256 Pin: {tool.schemaHash ? tool.schemaHash.slice(0, 24) : 'n/a'}…
-                            {drifted && draft.pinnedHashes[tool.name] && (
+                            {drifted && (extra?.previousHash || draft.pinnedHashes[tool.name]) && (
                               <span className="text-[#D97706] ml-2">
-                                (was {draft.pinnedHashes[tool.name].slice(0, 12)}…)
+                                (was {(extra?.previousHash || draft.pinnedHashes[tool.name]).slice(0, 12)}…)
                               </span>
                             )}
                           </div>
@@ -1275,6 +1326,16 @@ export function McpConnectorsPanel({
               );
             })}
           </div>
+          {draft.writePolicy === 'allow' && (
+            <div className="mt-3 flex items-start gap-2 rounded-md border border-[#D97706]/40 bg-[#FFFBEB] px-3 py-2 text-[12px] text-[#92400E]">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                Automatic writes enabled: scoped agents will execute allowlisted write and
+                destructive tools on this server without pausing for operator approval. Only enable
+                this on trusted servers with least-privilege credentials.
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Section 5: Per-Agent Scoping */}

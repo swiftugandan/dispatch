@@ -8,6 +8,7 @@ import {
   getMcpCredentials,
   saveMcpCredentials,
 } from './mcpVault.ts';
+import { assertSafePublicUrlSync } from './urlSafety.ts';
 
 export const MCP_OAUTH_STATE_COOKIE = 'mcp_oauth_state_nonce';
 export const MCP_OAUTH_CALLBACK_PATH = '/auth/mcp/callback';
@@ -170,11 +171,24 @@ async function fetchJsonOptional(
  * 2. RFC 9728 Path-Aware Protected Resource Metadata (/.well-known/oauth-protected-resource/<path> -> root)
  * 3. RFC 8414 / OpenID Connect Authorization Server Metadata
  */
+function assertSafeHttpsEndpoint(rawUrl: string, label: string): string {
+  let parsed: URL;
+  try {
+    parsed = assertSafePublicUrlSync(rawUrl);
+  } catch {
+    throw new Error(`Invalid or unsafe OAuth ${label} URL.`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`OAuth ${label} URL must use https://.`);
+  }
+  return parsed.href;
+}
+
 export async function discoverMcpOAuthMetadata(
   mcpUrl: string,
   httpRequest: typeof safeRequestPublicHttp = safeRequestPublicHttp,
 ): Promise<DiscoveredOAuthMetadata> {
-  const parsedMcp = new URL(mcpUrl);
+  const parsedMcp = assertSafePublicUrlSync(mcpUrl);
   if (parsedMcp.protocol !== 'https:') {
     throw new Error('OAuth 2.1 MCP discovery requires an https:// endpoint.');
   }
@@ -208,7 +222,14 @@ export async function discoverMcpOAuthMetadata(
     if (probe.status === 401 || probe.status === 403) {
       const parsed = parseWwwAuthenticateHeader(probe.headers.get('www-authenticate'));
       if (parsed.params['resource_metadata']) {
-        resourceMetadataUrl = parsed.params['resource_metadata'];
+        try {
+          resourceMetadataUrl = assertSafeHttpsEndpoint(
+            parsed.params['resource_metadata'],
+            'resource_metadata',
+          );
+        } catch {
+          resourceMetadataUrl = null;
+        }
       }
       if (parsed.params['scope']) {
         initialScopes = parsed.params['scope'].split(/\s+/).filter(Boolean);
@@ -238,14 +259,24 @@ export async function discoverMcpOAuthMetadata(
   const authServers = Array.isArray(prm?.['authorization_servers'])
     ? (prm?.['authorization_servers'] as unknown[]).filter((s): s is string => typeof s === 'string')
     : [];
-  const authServerIssuer = authServers[0] || parsedMcp.origin;
+  const authServerIssuer = authServers[0]
+    ? assertSafeHttpsEndpoint(authServers[0], 'authorization_server issuer')
+    : parsedMcp.origin;
   const prmScopes = Array.isArray(prm?.['scopes_supported'])
     ? (prm?.['scopes_supported'] as unknown[]).filter((s): s is string => typeof s === 'string')
     : [];
-  const prmResource =
-    typeof prm?.['resource'] === 'string' && prm['resource'].startsWith('https://')
-      ? prm['resource']
-      : canonicalResource;
+
+  let prmResource = canonicalResource;
+  if (typeof prm?.['resource'] === 'string' && prm['resource'].trim()) {
+    const validatedResource = assertSafeHttpsEndpoint(prm['resource'].trim(), 'resource');
+    const parsedResource = new URL(validatedResource);
+    if (parsedResource.origin !== parsedMcp.origin) {
+      throw new Error(
+        'Protected resource metadata resource origin does not match the MCP server origin.',
+      );
+    }
+    prmResource = validatedResource;
+  }
 
   // Step 3: RFC 8414 / OIDC Authorization Server Metadata
   const issuerUrl = new URL(authServerIssuer);
@@ -274,6 +305,16 @@ export async function discoverMcpOAuthMetadata(
     );
   }
 
+  const authorizationEndpoint = assertSafeHttpsEndpoint(
+    asMeta['authorization_endpoint'],
+    'authorization_endpoint',
+  );
+  const tokenEndpoint = assertSafeHttpsEndpoint(asMeta['token_endpoint'], 'token_endpoint');
+  const registrationEndpoint =
+    typeof asMeta['registration_endpoint'] === 'string' && asMeta['registration_endpoint'].trim()
+      ? assertSafeHttpsEndpoint(asMeta['registration_endpoint'], 'registration_endpoint')
+      : undefined;
+
   const codeChallengeMethods = Array.isArray(asMeta['code_challenge_methods_supported'])
     ? (asMeta['code_challenge_methods_supported'] as unknown[]).map(String)
     : ['S256'];
@@ -290,10 +331,9 @@ export async function discoverMcpOAuthMetadata(
     : ['none', 'client_secret_post'];
 
   return {
-    authorizationEndpoint: asMeta['authorization_endpoint'],
-    tokenEndpoint: asMeta['token_endpoint'],
-    registrationEndpoint:
-      typeof asMeta['registration_endpoint'] === 'string' ? asMeta['registration_endpoint'] : undefined,
+    authorizationEndpoint,
+    tokenEndpoint,
+    registrationEndpoint,
     cimdSupported: asMeta['client_id_metadata_document_supported'] === true,
     pkceS256Supported,
     scopesSupported: initialScopes.length > 0 ? initialScopes : prmScopes.length > 0 ? prmScopes : asScopes,
@@ -306,6 +346,7 @@ export async function resolveOAuthClientIdentity(opts: {
   meta: DiscoveredOAuthMetadata;
   manualClientId?: string;
   manualClientSecret?: string;
+  existingRegistrationMode?: McpOAuthRegistrationMode;
   httpRequest?: typeof safeRequestPublicHttp;
 }): Promise<{
   clientId: string;
@@ -314,9 +355,14 @@ export async function resolveOAuthClientIdentity(opts: {
   registrationMode: McpOAuthRegistrationMode;
 }> {
   const httpRequest = opts.httpRequest ?? safeRequestPublicHttp;
+  const cimdUrl = getMcpClientMetadataUrl();
+  const trimmedClientId = opts.manualClientId?.trim() || '';
+  const isStoredCimdClient =
+    opts.existingRegistrationMode === 'cimd' &&
+    (!trimmedClientId || trimmedClientId.endsWith(MCP_CIMD_PATH));
 
-  // Priority 1: Explicit user-supplied Client ID (pre-registered enterprise app)
-  if (opts.manualClientId?.trim()) {
+  // Priority 1: Explicit user-supplied Client ID (pre-registered app) OR cached DCR client_id
+  if (trimmedClientId && !isStoredCimdClient) {
     const hasSecret = Boolean(opts.manualClientSecret?.trim());
     const authMethod: 'none' | 'client_secret_post' | 'client_secret_basic' = !hasSecret
       ? 'none'
@@ -325,15 +371,14 @@ export async function resolveOAuthClientIdentity(opts: {
         ? 'client_secret_basic'
         : 'client_secret_post';
     return {
-      clientId: opts.manualClientId.trim(),
+      clientId: trimmedClientId,
       clientSecret: opts.manualClientSecret?.trim() || undefined,
       tokenAuthMethod: authMethod,
-      registrationMode: 'manual',
+      registrationMode: opts.existingRegistrationMode === 'dcr' ? 'dcr' : 'manual',
     };
   }
 
   // Priority 2: MCP 2025-11-25 Client ID Metadata Document (CIMD)
-  const cimdUrl = getMcpClientMetadataUrl();
   if (opts.meta.cimdSupported && cimdUrl.startsWith('https://')) {
     return {
       clientId: cimdUrl,

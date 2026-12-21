@@ -72,6 +72,7 @@ export async function startMcpOAuth(
     oauthClientSecret?: string;
     oauthScope?: string;
     extraScopes?: string;
+    oauthRegistrationMode?: McpOAuthRegistrationMode;
   },
 ): Promise<{
   authorizeUrl: string;

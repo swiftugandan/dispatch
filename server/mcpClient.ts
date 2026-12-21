@@ -653,22 +653,65 @@ export class StreamableHttpMcpClient {
     if (this.initialized) {
       return { protocolVersion: this.protocolVersion, serverInfo: this.serverInfo };
     }
-    const result = (await this.sendRpc(
-      'initialize',
-      {
-        protocolVersion: MCP_PROTOCOL_VERSION,
-        capabilities: {},
-        clientInfo: { name: 'Dispatch', version: '1.0.0' },
-      },
-      { isInitialize: true, timeoutMs: this.connectTimeoutMs, signal },
-    )) as {
-      protocolVersion?: string;
-      serverInfo?: { name?: string; version?: string };
-    } | undefined;
+
+    let result:
+      | {
+          protocolVersion?: string;
+          serverInfo?: { name?: string; version?: string };
+        }
+      | undefined;
+    let selectedVersion: string = MCP_PROTOCOL_VERSION;
+    let lastError: unknown;
+
+    for (let i = 0; i < MCP_SUPPORTED_VERSIONS.length; i += 1) {
+      const candidateVersion = MCP_SUPPORTED_VERSIONS[i];
+      selectedVersion = candidateVersion;
+      this.protocolVersion = candidateVersion;
+      try {
+        result = (await this.sendRpc(
+          'initialize',
+          {
+            protocolVersion: candidateVersion,
+            capabilities: {},
+            clientInfo: { name: 'Dispatch', version: '1.0.0' },
+          },
+          { isInitialize: true, timeoutMs: this.connectTimeoutMs, signal },
+        )) as
+          | {
+              protocolVersion?: string;
+              serverInfo?: { name?: string; version?: string };
+            }
+          | undefined;
+        lastError = undefined;
+        break;
+      } catch (err) {
+        lastError = err;
+        // Never downgrade-retry on auth errors, aborts, or timeouts
+        if (
+          err instanceof McpUnauthorizedError ||
+          err instanceof McpInsufficientScopeError ||
+          (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError'))
+        ) {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : '';
+        const looksLikeVersionRejection =
+          /HTTP 400|protocol|version|unsupported|-32602/i.test(msg);
+        if (!looksLikeVersionRejection || i === MCP_SUPPORTED_VERSIONS.length - 1) {
+          throw err;
+        }
+      }
+    }
+
+    if (lastError) {
+      throw lastError;
+    }
 
     const negotiated = result?.protocolVersion;
     if (typeof negotiated === 'string' && negotiated.trim()) {
       this.protocolVersion = negotiated.trim().slice(0, 32);
+    } else {
+      this.protocolVersion = selectedVersion;
     }
     this.serverInfo = {
       name: typeof result?.serverInfo?.name === 'string' ? result.serverInfo.name.slice(0, 120) : undefined,

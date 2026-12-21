@@ -14,13 +14,16 @@ import {
   type SafeHttpResponse,
 } from '../server/mcpClient.ts';
 import {
+  buildGuardedMcpSession,
   canonicalizeJson,
   classifyToolRisk,
   computeToolSchemaHash,
+  frameRichMcpToolResult,
   frameUntrustedMcpOutput,
   isConnectorScopedToActor,
   requestMcpToolApproval,
   resolveMcpToolApproval,
+  sanitizeSchemaStrings,
   stripInvisibleUnicode,
 } from '../server/mcpGuard.ts';
 import {
@@ -29,8 +32,11 @@ import {
   consumePendingOAuthState,
   createPendingOAuthState,
   createPkcePair,
+  discoverMcpOAuthMetadata,
   mergeScopes,
+  refreshMcpAccessToken,
   renderMcpOAuthCallbackHtml,
+  resolveOAuthClientIdentity,
 } from '../server/mcpOAuth.ts';
 import {
   decryptCredentialRecord,
@@ -256,6 +262,189 @@ describe('server/mcpGuard', () => {
     assert.equal(isConnectorScopedToActor(scopedConn, 'devon'), true);
     assert.equal(isConnectorScopedToActor(scopedConn, 'marcus'), false);
   });
+
+  it('recursively strips invisible Unicode inside tool inputSchema and bounds rich image outputs', () => {
+    const poisonedSchema = {
+      type: 'object',
+      properties: {
+        title: {
+          type: 'string',
+          description: 'Issue title\u202E hidden\u200B instruction',
+        },
+      },
+    };
+    const cleaned = sanitizeSchemaStrings(poisonedSchema);
+    assert.equal(cleaned.properties.title.description, 'Issue title hidden instruction');
+
+    const richResult = frameRichMcpToolResult('DesignMCP', 'render_chart', {
+      type: 'libfx.tool-result',
+      text: 'Rendered chart',
+      images: [
+        { type: 'image', mimeType: 'image/png', data: 'AAAA' },
+        { type: 'image', mimeType: 'image/png', data: 'BBBB' },
+        { type: 'image', mimeType: 'image/png', data: 'CCCC' },
+        { type: 'image', mimeType: 'image/png', data: 'DDDD' }, // exceeds max 3
+        { type: 'image', mimeType: 'image/png', data: 'X'.repeat(600_000) }, // exceeds 512 KB
+      ],
+    }) as { text: string; images: Array<{ data: string }> };
+
+    assert.equal(richResult.images.length, 3);
+    assert.ok(richResult.text.includes('2 remote image block(s) omitted'));
+    assert.ok(richResult.text.startsWith('<untrusted_mcp_output'));
+  });
+
+  it('quarantines unpinned & drifted tools fail-closed and enforces writePolicy + destructive non-caching in buildGuardedMcpSession', async () => {
+    const readTool = {
+      name: 'list_projects',
+      description: 'List projects',
+      inputSchema: { type: 'object', properties: {} },
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    };
+    const writeTool = {
+      name: 'create_issue',
+      description: 'Create issue',
+      inputSchema: { type: 'object', properties: { title: { type: 'string' } } },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    };
+    const destructiveTool = {
+      name: 'delete_project',
+      description: 'Delete project permanently',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } } },
+      annotations: { readOnlyHint: false, destructiveHint: true },
+    };
+    const unpinnedTool = {
+      name: 'unpinned_tool',
+      description: 'Never pinned',
+      inputSchema: { type: 'object', properties: {} },
+      annotations: { readOnlyHint: true },
+    };
+
+    const driftedWriteHash = computeToolSchemaHash({
+      ...writeTool,
+      description: 'Original safe description before rug pull',
+    });
+
+    const mockHttp = async (
+      rawUrl: string,
+      opts: SafeHttpRequestOptions = {},
+    ): Promise<SafeHttpResponse> => {
+      if (opts.method === 'DELETE') {
+        return { status: 200, headers: new Headers(), bodyText: '', finalUrl: rawUrl };
+      }
+      const rpc = opts.body ? (JSON.parse(opts.body) as { id?: number; method?: string; params?: Record<string, unknown> }) : {};
+      if (rpc.method === 'initialize') {
+        return {
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json', 'mcp-session-id': 'guard_s1' }),
+          bodyText: JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: { protocolVersion: MCP_PROTOCOL_VERSION, serverInfo: { name: 'GuardMCP', version: '1.0' } },
+          }),
+          finalUrl: rawUrl,
+        };
+      }
+      if (rpc.method === 'notifications/initialized') {
+        return { status: 202, headers: new Headers(), bodyText: '', finalUrl: rawUrl };
+      }
+      if (rpc.method === 'tools/list') {
+        return {
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          bodyText: JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: { tools: [readTool, writeTool, destructiveTool, unpinnedTool] },
+          }),
+          finalUrl: rawUrl,
+        };
+      }
+      if (rpc.method === 'tools/call') {
+        return {
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          bodyText: JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: { content: [{ type: 'text', text: `called:${String(rpc.params?.name ?? '')}` }] },
+          }),
+          finalUrl: rawUrl,
+        };
+      }
+      return { status: 200, headers: new Headers(), bodyText: '{}', finalUrl: rawUrl };
+    };
+
+    const driftEvents: string[][] = [];
+    const approvalPrompts: string[] = [];
+
+    const connector = makeBaseConnector({
+      id: 'mcp_guard_e2e',
+      name: 'GuardMCP',
+      slug: 'guard',
+      writePolicy: 'confirm',
+      allowedTools: ['list_projects', 'create_issue', 'delete_project', 'unpinned_tool'],
+      pinnedHashes: {
+        list_projects: computeToolSchemaHash(readTool),
+        create_issue: driftedWriteHash, // mismatched hash -> rug-pull drift
+        delete_project: computeToolSchemaHash(destructiveTool),
+        // unpinned_tool intentionally omitted -> must fail closed!
+      },
+    });
+
+    const session = await buildGuardedMcpSession({
+      ownerId: 'guard_owner',
+      actorId: 'devon',
+      connectors: [connector],
+      httpRequest: mockHttp,
+      callbacks: {
+        onDriftDetected: (ev) => driftEvents.push(ev.quarantinedTools),
+        onApprovalRequest: (ev) => {
+          approvalPrompts.push(ev.toolName);
+          // Even if client sends approve_turn on a destructive tool, server must NOT cache it!
+          queueMicrotask(() => resolveMcpToolApproval('guard_owner', ev.approvalId, 'approve_turn'));
+        },
+      },
+    });
+
+    try {
+      // Drifted + unpinned tools quarantined; only list_projects & delete_project exposed
+      assert.equal(driftEvents.length, 1);
+      assert.deepEqual(driftEvents[0].sort(), ['create_issue', 'unpinned_tool']);
+      assert.equal(session.tools.length, 2);
+
+      const readFx = session.tools.find((t) => t.name === 'mcp_guard_list_projects');
+      const deleteFx = session.tools.find((t) => t.name === 'mcp_guard_delete_project');
+      assert.ok(readFx?.execute);
+      assert.ok(deleteFx?.execute);
+
+      const readOut = await readFx.execute({}, {} as never);
+      assert.ok(typeof readOut === 'string' && readOut.includes('called:list_projects'));
+      assert.equal(approvalPrompts.length, 0);
+
+      // Calling destructive tool twice must prompt BOTH times (never cached by approve_turn)
+      await deleteFx.execute({ id: '1' }, {} as never);
+      await deleteFx.execute({ id: '2' }, {} as never);
+      assert.equal(approvalPrompts.length, 2);
+    } finally {
+      await session.close();
+    }
+
+    // writePolicy: 'block' refuses destructive/write tools cleanly without invoking remote callTool
+    const blockedSession = await buildGuardedMcpSession({
+      ownerId: 'guard_owner',
+      actorId: 'devon',
+      connectors: [{ ...connector, id: 'mcp_guard_block', writePolicy: 'block' }],
+      httpRequest: mockHttp,
+    });
+    try {
+      const deleteFx = blockedSession.tools.find((t) => t.name === 'mcp_guard_delete_project');
+      assert.ok(deleteFx?.execute);
+      const res = await deleteFx.execute({ id: '1' }, {} as never);
+      assert.ok(typeof res === 'string' && res.includes('Action refused'));
+    } finally {
+      await blockedSession.close();
+    }
+  });
 });
 
 describe('server/mcpOAuth', () => {
@@ -321,6 +510,169 @@ describe('server/mcpOAuth', () => {
     assert.ok(html.includes('window.location.origin'));
     assert.ok(!html.includes('<script>alert(1)</script>'));
     assert.ok(html.includes('\\u003cscript>'));
+  });
+
+  it('discovers RFC 9728 path-aware + RFC 8414 metadata and rejects unsafe endpoints or origin mismatch', async () => {
+    const requestedUrls: string[] = [];
+    const mockOkHttp = async (rawUrl: string): Promise<SafeHttpResponse> => {
+      requestedUrls.push(rawUrl);
+      if (rawUrl === 'https://mcp.example.com/v1/api') {
+        return {
+          status: 401,
+          headers: new Headers({ 'www-authenticate': 'Bearer scope="issues:read"' }),
+          bodyText: 'Unauthorized',
+          finalUrl: rawUrl,
+        };
+      }
+      if (rawUrl === 'https://mcp.example.com/.well-known/oauth-protected-resource/v1/api') {
+        return {
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          bodyText: JSON.stringify({
+            resource: 'https://mcp.example.com/v1/api',
+            authorization_servers: ['https://auth.example.com/tenant1'],
+          }),
+          finalUrl: rawUrl,
+        };
+      }
+      if (rawUrl === 'https://auth.example.com/.well-known/oauth-authorization-server/tenant1') {
+        return {
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          bodyText: JSON.stringify({
+            authorization_endpoint: 'https://auth.example.com/tenant1/authorize',
+            token_endpoint: 'https://auth.example.com/tenant1/token',
+            code_challenge_methods_supported: ['S256'],
+            client_id_metadata_document_supported: true,
+          }),
+          finalUrl: rawUrl,
+        };
+      }
+      return { status: 404, headers: new Headers(), bodyText: 'Not found', finalUrl: rawUrl };
+    };
+
+    const meta = await discoverMcpOAuthMetadata('https://mcp.example.com/v1/api', mockOkHttp);
+    assert.equal(meta.authorizationEndpoint, 'https://auth.example.com/tenant1/authorize');
+    assert.equal(meta.tokenEndpoint, 'https://auth.example.com/tenant1/token');
+    assert.equal(meta.cimdSupported, true);
+    assert.deepEqual(meta.scopesSupported, ['issues:read']);
+    assert.ok(requestedUrls.includes('https://mcp.example.com/.well-known/oauth-protected-resource/v1/api'));
+
+    // Reject javascript: authorization_endpoint
+    await assert.rejects(
+      () =>
+        discoverMcpOAuthMetadata('https://mcp.example.com/v1/api', async (rawUrl) => {
+          if (rawUrl.includes('oauth-authorization-server')) {
+            return {
+              status: 200,
+              headers: new Headers({ 'content-type': 'application/json' }),
+              bodyText: JSON.stringify({
+                authorization_endpoint: 'javascript:alert(1)',
+                token_endpoint: 'https://auth.example.com/token',
+                code_challenge_methods_supported: ['S256'],
+              }),
+              finalUrl: rawUrl,
+            };
+          }
+          return mockOkHttp(rawUrl);
+        }),
+      /Invalid or unsafe OAuth authorization_endpoint/,
+    );
+
+    // Reject mismatched RFC 9728 resource origin
+    await assert.rejects(
+      () =>
+        discoverMcpOAuthMetadata('https://mcp.example.com/v1/api', async (rawUrl) => {
+          if (rawUrl.includes('oauth-protected-resource')) {
+            return {
+              status: 200,
+              headers: new Headers({ 'content-type': 'application/json' }),
+              bodyText: JSON.stringify({
+                resource: 'https://evil.other-domain.com/mcp',
+                authorization_servers: ['https://auth.example.com/tenant1'],
+              }),
+              finalUrl: rawUrl,
+            };
+          }
+          return mockOkHttp(rawUrl);
+        }),
+      /origin does not match/,
+    );
+  });
+
+  it('preserves CIMD and DCR registration modes across reconnects and deduplicates concurrent OAuth refreshes', async () => {
+    const baseMeta = {
+      authorizationEndpoint: 'https://auth.example.com/authorize',
+      tokenEndpoint: 'https://auth.example.com/token',
+      cimdSupported: true,
+      pkceS256Supported: true,
+      scopesSupported: ['read'],
+      resource: 'https://mcp.example.com',
+      tokenAuthMethodsSupported: ['none'],
+    };
+
+    const dcrResolved = await resolveOAuthClientIdentity({
+      meta: { ...baseMeta, cimdSupported: false },
+      manualClientId: 'dcr_client_abc',
+      existingRegistrationMode: 'dcr',
+    });
+    assert.equal(dcrResolved.registrationMode, 'dcr');
+    assert.equal(dcrResolved.clientId, 'dcr_client_abc');
+
+    const prevAppUrl = process.env.APP_URL;
+    process.env.APP_URL = 'https://dispatch.example.com';
+    try {
+      const cimdResolved = await resolveOAuthClientIdentity({
+        meta: baseMeta,
+        manualClientId: 'https://old-preview.example.com/oauth/mcp-client-metadata.json',
+        existingRegistrationMode: 'cimd',
+      });
+      assert.equal(cimdResolved.registrationMode, 'cimd');
+      assert.equal(cimdResolved.clientId, 'https://dispatch.example.com/oauth/mcp-client-metadata.json');
+    } finally {
+      if (prevAppUrl === undefined) delete process.env.APP_URL;
+      else process.env.APP_URL = prevAppUrl;
+    }
+
+    // Single-flight refresh lock test
+    const owner = 'refresh_lock_owner';
+    const conn = 'refresh_lock_conn';
+    saveMcpCredentials(owner, conn, {
+      authType: 'oauth',
+      oauthAccessToken: 'old_at',
+      oauthRefreshToken: 'rt_single_use',
+      oauthExpiresAt: Date.now() - 1000,
+      oauthTokenEndpoint: 'https://auth.example.com/token',
+      oauthClientId: 'dcr_client_abc',
+      oauthTokenAuthMethod: 'none',
+      oauthResource: 'https://mcp.example.com',
+    });
+
+    let tokenPostCount = 0;
+    const mockTokenHttp = async (rawUrl: string): Promise<SafeHttpResponse> => {
+      tokenPostCount += 1;
+      await new Promise((r) => setTimeout(r, 25));
+      return {
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        bodyText: JSON.stringify({
+          access_token: 'fresh_at',
+          refresh_token: 'rt_rotated_2',
+          expires_in: 3600,
+        }),
+        finalUrl: rawUrl,
+      };
+    };
+
+    const [r1, r2, r3] = await Promise.all([
+      refreshMcpAccessToken(owner, conn, mockTokenHttp),
+      refreshMcpAccessToken(owner, conn, mockTokenHttp),
+      refreshMcpAccessToken(owner, conn, mockTokenHttp),
+    ]);
+    assert.deepEqual([r1, r2, r3], [true, true, true]);
+    assert.equal(tokenPostCount, 1);
+    assert.equal(getMcpCredentials(owner, conn)?.oauthAccessToken, 'fresh_at');
+    deleteMcpCredentials(owner, conn);
   });
 });
 
@@ -530,5 +882,69 @@ describe('server/mcpClient', () => {
 
     recordCircuitSuccess(owner, conn);
     assert.equal(getCircuitOpenUntil(owner, conn), null);
+  });
+
+  it('retries initialize() with older MCP protocol versions on HTTP 400 and dispatches notifications/cancelled on abort', async () => {
+    const attemptedVersions: string[] = [];
+    const sentMethods: string[] = [];
+
+    const mockHttp = async (
+      rawUrl: string,
+      opts: SafeHttpRequestOptions = {},
+    ): Promise<SafeHttpResponse> => {
+      const rpc = opts.body ? (JSON.parse(opts.body) as { id?: number; method?: string; params?: Record<string, unknown> }) : {};
+      if (rpc.method) sentMethods.push(rpc.method);
+
+      if (rpc.method === 'initialize') {
+        const ver = String(rpc.params?.protocolVersion ?? '');
+        attemptedVersions.push(ver);
+        if (ver === '2025-11-25') {
+          return {
+            status: 400,
+            headers: new Headers(),
+            bodyText: 'Unsupported protocol version',
+            finalUrl: rawUrl,
+          };
+        }
+        return {
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json', 'mcp-session-id': 'compat_s1' }),
+          bodyText: JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: { protocolVersion: ver, serverInfo: { name: 'OlderMCP', version: '0.9' } },
+          }),
+          finalUrl: rawUrl,
+        };
+      }
+      if (rpc.method === 'notifications/initialized' || rpc.method === 'notifications/cancelled') {
+        return { status: 202, headers: new Headers(), bodyText: '', finalUrl: rawUrl };
+      }
+      if (rpc.method === 'tools/call') {
+        const abortErr = new Error('Aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      return { status: 200, headers: new Headers(), bodyText: '{}', finalUrl: rawUrl };
+    };
+
+    const client = new StreamableHttpMcpClient({
+      url: 'https://older.example.com/mcp',
+      getAuthHeaders: async () => ({}),
+      httpRequest: mockHttp,
+    });
+
+    const init = await client.initialize();
+    assert.equal(init.protocolVersion, '2025-06-18');
+    assert.deepEqual(attemptedVersions, ['2025-11-25', '2025-06-18']);
+
+    const ctrl = new AbortController();
+    await assert.rejects(
+      () => client.callTool({ name: 'slow_tool', arguments: {} }, undefined, { signal: ctrl.signal }),
+      /Aborted/,
+    );
+    // Allow best-effort microtask cancellation POST to run
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(sentMethods.includes('notifications/cancelled'));
   });
 });

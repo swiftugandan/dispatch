@@ -782,14 +782,21 @@ export default function App() {
               const outcome = String(event.outcome ?? 'ok');
               const detail = String(event.detail ?? '');
               const durationMs = Number(event.durationMs ?? 0);
+              const hashPrefix =
+                typeof event.schemaHashPrefix === 'string' && event.schemaHashPrefix.trim()
+                  ? event.schemaHashPrefix.trim()
+                  : '';
+              const parts = [
+                outcome,
+                hashPrefix ? `pin ${hashPrefix}` : '',
+                detail,
+                durationMs > 0 ? `${durationMs}ms` : '',
+              ].filter(Boolean);
               await appendTaskLog(uid, taskSnapshot.id, {
                 actorId,
-                kind: outcome === 'error' || outcome === 'denied' ? 'error' : 'tool',
+                kind: outcome === 'error' || outcome === 'denied' || outcome === 'blocked' ? 'error' : 'tool',
                 title: `${connName}: ${toolName}`,
-                detail: `${outcome}${detail ? ` · ${detail}` : ''}${durationMs > 0 ? ` (${durationMs}ms)` : ''}`.slice(
-                  0,
-                  1000,
-                ),
+                detail: parts.join(' · ').slice(0, 1000),
               });
               bumpTaskLogRefresh(taskSnapshot.id);
             } else if (type === 'error') {
@@ -1669,6 +1676,7 @@ export default function App() {
         oauthClientId: connector.oauthClientId || undefined,
         oauthScope: connector.oauthScope || undefined,
         extraScopes: requiredScope || undefined,
+        oauthRegistrationMode: connector.oauthRegistrationMode,
       });
       const popupResult = await openMcpOAuthPopup({
         authorizeUrl: started.authorizeUrl,
@@ -1684,10 +1692,18 @@ export default function App() {
       if (!popupResult.ok) {
         throw new Error(popupResult.error || 'Step-up authorization did not complete.');
       }
+      if (user && (started.scope !== connector.oauthScope || started.clientId !== connector.oauthClientId)) {
+        await saveMcpConnector(user.uid, {
+          ...connector,
+          oauthClientId: started.clientId || connector.oauthClientId,
+          oauthRegistrationMode: started.registrationMode || connector.oauthRegistrationMode,
+          oauthScope: started.scope || connector.oauthScope,
+        }).catch(() => {});
+      }
       setPendingMcpStepUps((prev) => prev.filter((s) => s.connectorId !== connectorId));
       pushToast('success', `Authorized additional permissions for ${connector.name}.`);
     },
-    [handleGetIdToken, pushToast],
+    [handleGetIdToken, pushToast, user],
   );
 
   const handleDismissMcpStepUp = useCallback((connectorId: string) => {

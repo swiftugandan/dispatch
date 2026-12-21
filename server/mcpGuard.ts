@@ -19,6 +19,7 @@ import {
   recordCircuitFailure,
   recordCircuitSuccess,
   type RawMcpTool,
+  type safeRequestPublicHttp,
 } from './mcpClient.ts';
 import { refreshMcpAccessToken } from './mcpOAuth.ts';
 import {
@@ -28,6 +29,8 @@ import {
 } from './mcpVault.ts';
 
 const MAX_MCP_TOOL_OUTPUT_BYTES = 64 * 1024;
+const MAX_MCP_RESULT_IMAGES = 3;
+const MAX_MCP_IMAGE_BASE64_BYTES = 512 * 1024;
 const DESTRUCTIVE_NAME_RE =
   /(?:^|[_\-.])(delete|remove|destroy|drop|purge|wipe|revoke|terminate|kill|reset|force_push|cancel_subscription|refund|charge)(?:$|[_\-.])/i;
 const WRITE_NAME_RE =
@@ -43,6 +46,28 @@ export function stripInvisibleUnicode(text: string): string {
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
     .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '')
     .replace(/[\u{E0000}-\u{E007F}]/gu, '');
+}
+
+/**
+ * Recursively strips invisible Unicode characters from all string values and keys inside
+ * remote MCP parameter schemas (with a depth guard against adversarial nesting).
+ */
+export function sanitizeSchemaStrings<T>(value: T, depth = 0): T {
+  if (depth > 20 || value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    return stripInvisibleUnicode(value) as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeSchemaStrings(item, depth + 1)) as T;
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[stripInvisibleUnicode(k)] = sanitizeSchemaStrings(v, depth + 1);
+    }
+    return out as T;
+  }
+  return value;
 }
 
 /**
@@ -117,6 +142,68 @@ export function frameUntrustedMcpOutput(
     ? `\n[Output truncated at ${Math.round(maxBytes / 1024)} KB limit.]`
     : '';
   return `<untrusted_mcp_output server="${safeServer}" tool="${safeTool}">\n${body}${truncNote}\n</untrusted_mcp_output>`;
+}
+
+/**
+ * Frames and bounds a rich libfx MCP tool result (text + optional image blocks).
+ * Drops oversized/excessive images so remote servers cannot blow up context or memory.
+ */
+export function frameRichMcpToolResult(
+  serverName: string,
+  toolName: string,
+  rawResult: unknown,
+): unknown {
+  if (typeof rawResult === 'string') {
+    return frameUntrustedMcpOutput(serverName, toolName, rawResult);
+  }
+  if (
+    rawResult &&
+    typeof rawResult === 'object' &&
+    'text' in rawResult &&
+    typeof (rawResult as { text: unknown }).text === 'string'
+  ) {
+    const obj = rawResult as {
+      type?: string;
+      text: string;
+      images?: Array<{ type?: string; mimeType?: string; data?: string }>;
+      [key: string]: unknown;
+    };
+    const rawImages = Array.isArray(obj.images) ? obj.images : [];
+    const keptImages: Array<{ type: 'image'; mimeType: string; data: string }> = [];
+    let droppedImages = 0;
+    for (const img of rawImages) {
+      const mime = typeof img?.mimeType === 'string' ? img.mimeType.trim().toLowerCase() : '';
+      const data = typeof img?.data === 'string' ? img.data : '';
+      if (
+        keptImages.length < MAX_MCP_RESULT_IMAGES &&
+        mime.startsWith('image/') &&
+        data.length > 0 &&
+        Buffer.byteLength(data, 'utf8') <= MAX_MCP_IMAGE_BASE64_BYTES
+      ) {
+        keptImages.push({ type: 'image', mimeType: mime, data });
+      } else {
+        droppedImages += 1;
+      }
+    }
+    const extraNote =
+      droppedImages > 0
+        ? `\n[${droppedImages} remote image block(s) omitted due to size or count limits.]`
+        : '';
+    const framedText = frameUntrustedMcpOutput(
+      serverName,
+      toolName,
+      `${obj.text}${extraNote}`,
+    );
+    if (keptImages.length === 0) {
+      return framedText;
+    }
+    return {
+      ...obj,
+      text: framedText,
+      images: keptImages,
+    };
+  }
+  return frameUntrustedMcpOutput(serverName, toolName, JSON.stringify(rawResult));
 }
 
 // --- Pending Write-Action Approval Broker ---
@@ -301,6 +388,7 @@ export async function buildGuardedMcpSession(opts: {
   connectors: McpConnectorDTO[];
   callbacks?: GuardedMcpSessionCallbacks;
   signal?: AbortSignal;
+  httpRequest?: typeof safeRequestPublicHttp;
 }): Promise<GuardedMcpSessionResult> {
   const eligible = opts.connectors.filter(
     (c) => isConnectorScopedToActor(c, opts.actorId) && c.allowedTools.length > 0,
@@ -340,6 +428,7 @@ export async function buildGuardedMcpSession(opts: {
       },
       connectTimeoutMs: 8_000,
       callTimeoutMs: 30_000,
+      httpRequest: opts.httpRequest,
     });
 
     try {
@@ -369,8 +458,8 @@ export async function buildGuardedMcpSession(opts: {
         if (!allowSet.has(rawTool.name)) continue;
         const liveHash = computeToolSchemaHash(rawTool);
         const pinned = connector.pinnedHashes[rawTool.name];
-        if (pinned && pinned !== liveHash) {
-          // Rug-pull / silent schema mutation detected! Quarantine tool.
+        if (!pinned || pinned !== liveHash) {
+          // Fail-closed: unpinned or silently mutated tool schemas are quarantined until reviewed.
           quarantinedTools.push(rawTool.name);
           continue;
         }
@@ -378,6 +467,9 @@ export async function buildGuardedMcpSession(opts: {
         const cleanDescription = stripInvisibleUnicode(rawTool.description || 'MCP tool').slice(
           0,
           1200,
+        );
+        const cleanInputSchema = sanitizeSchemaStrings(
+          rawTool.inputSchema ?? { type: 'object', properties: {} },
         );
         toolMetaByName.set(rawTool.name, {
           riskClass,
@@ -387,6 +479,7 @@ export async function buildGuardedMcpSession(opts: {
         safeTools.push({
           ...rawTool,
           description: cleanDescription,
+          inputSchema: cleanInputSchema,
         });
       }
 
@@ -440,12 +533,10 @@ export async function buildGuardedMcpSession(opts: {
 
       // Wrap each adapted tool with host-side write guardrails, libfx observation.wait(approval),
       // step-up 403 detection, and untrusted output framing.
-      for (const adaptedTool of adapter.tools) {
-        // Recover original MCP tool name via suffix matching against safeTools
-        const original = safeTools.find((t) => {
-          const expected = `${prefix}${t.name}`.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
-          return expected === adaptedTool.name || adaptedTool.name.startsWith(expected.slice(0, 58));
-        });
+      for (let idx = 0; idx < adapter.tools.length; idx += 1) {
+        const adaptedTool = adapter.tools[idx];
+        // createMcpAdapter maps catalog 1:1 in order, giving exact recovery even for colliding long tool names
+        const original = safeTools[idx];
         const originalName = original?.name ?? adaptedTool.name.replace(prefix, '');
         const meta = toolMetaByName.get(originalName) ?? {
           riskClass: 'write' as McpToolRiskClass,
@@ -552,7 +643,7 @@ export async function buildGuardedMcpSession(opts: {
                   ? `Operator denied executing "${originalName}" on "${connector.name}" with guidance: "${resolution.reason}". Respect this guidance and do not retry unchanged.`
                   : `Operator denied executing "${originalName}" on "${connector.name}". Do not retry this write action without explicit user instruction.`;
               }
-              if (resolution.action === 'approve_turn') {
+              if (resolution.action === 'approve_turn' && meta.riskClass !== 'destructive') {
                 turnApprovedTools.add(turnCacheKey);
               }
             }
@@ -567,34 +658,12 @@ export async function buildGuardedMcpSession(opts: {
                 toolName: originalName,
                 riskClass: meta.riskClass,
                 outcome: 'ok',
-                detail: `Executed cleanly (${meta.riskClass}, pin ${hashPrefix}).`,
+                detail: `Executed cleanly (${meta.riskClass}).`,
                 durationMs: Date.now() - startedAt,
                 schemaHashPrefix: hashPrefix,
               });
 
-              if (typeof rawResult === 'string') {
-                return frameUntrustedMcpOutput(connector.name, originalName, rawResult);
-              }
-              if (
-                rawResult &&
-                typeof rawResult === 'object' &&
-                'text' in rawResult &&
-                typeof (rawResult as { text: unknown }).text === 'string'
-              ) {
-                return {
-                  ...(rawResult as Record<string, unknown>),
-                  text: frameUntrustedMcpOutput(
-                    connector.name,
-                    originalName,
-                    (rawResult as { text: string }).text,
-                  ),
-                };
-              }
-              return frameUntrustedMcpOutput(
-                connector.name,
-                originalName,
-                JSON.stringify(rawResult),
-              );
+              return frameRichMcpToolResult(connector.name, originalName, rawResult);
             } catch (err) {
               if (err instanceof McpInsufficientScopeError) {
                 markMcpStepUpRequired(

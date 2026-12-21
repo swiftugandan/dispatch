@@ -85,6 +85,7 @@ import {
   classifyToolRisk,
   computeToolSchemaHash,
   resolveMcpToolApproval,
+  sanitizeSchemaStrings,
   stripInvisibleUnicode,
 } from './server/mcpGuard.ts';
 import {
@@ -1732,6 +1733,12 @@ async function startServer() {
     const manualClientSecret = clampString(req.body?.oauthClientSecret, 2048).trim();
     const configuredScope = clampString(req.body?.oauthScope, MCP_VALIDATION_LIMITS.scopeMax).trim();
     const extraScopes = clampString(req.body?.extraScopes, MCP_VALIDATION_LIMITS.scopeMax).trim();
+    const rawRegMode = req.body?.oauthRegistrationMode;
+    const existingRegistrationMode =
+      typeof rawRegMode === 'string' &&
+      (VALID_MCP_REG_MODES as readonly string[]).includes(rawRegMode)
+        ? (rawRegMode as McpConnectorDTO['oauthRegistrationMode'])
+        : undefined;
 
     if (!connectorId || !/^[a-zA-Z0-9_\-]+$/.test(connectorId) || !url.startsWith('https://')) {
       res.status(400).json({ ok: false, error: 'Valid connectorId and https:// MCP endpoint URL are required.' });
@@ -1745,6 +1752,7 @@ async function startServer() {
         meta,
         manualClientId: manualClientId || undefined,
         manualClientSecret: manualClientSecret || storedCred?.oauthClientSecret,
+        existingRegistrationMode,
       });
 
       const baseScope = configuredScope || storedCred?.oauthScope || meta.scopesSupported.join(' ');
@@ -1852,11 +1860,14 @@ async function startServer() {
         const previousHash = normalized.pinnedHashes[tool.name];
         const driftedFromPin = Boolean(previousHash && previousHash !== schemaHash);
         const rawDescription = stripInvisibleUnicode(tool.description ?? '');
+        const cleanInputSchema = sanitizeSchemaStrings(
+          tool.inputSchema ?? { type: 'object', properties: {} },
+        );
         return {
           name: tool.name.slice(0, MCP_VALIDATION_LIMITS.toolNameMax),
           description: rawDescription.slice(0, MCP_VALIDATION_LIMITS.toolDescriptionMax),
           rawDescription: rawDescription.slice(0, 2400),
-          inputSchema: tool.inputSchema ?? { type: 'object', properties: {} },
+          inputSchema: cleanInputSchema,
           riskClass: classifyToolRisk(tool),
           schemaHash,
           readOnlyHint: tool.annotations?.readOnlyHint === true,
