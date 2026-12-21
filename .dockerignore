@@ -10,3 +10,4 @@ tests
 npm-debug.log*
 .DS_Store
 .aistudio
+*.tsbuildinfo
