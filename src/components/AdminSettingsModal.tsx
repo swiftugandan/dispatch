@@ -4,6 +4,7 @@ import {
   Check,
   ChevronRight,
   Download,
+  Plug,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -11,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { ActorAvatar } from './ActorAvatar';
+import { McpConnectorsPanel } from './McpConnectorsPanel';
 import { Select, type SelectOption } from './Select';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import {
@@ -23,6 +25,8 @@ import {
   type AdminStatusResponse,
   type AgentModelOverride,
   type AgentOverrideDTO,
+  type McpAgentScopeMode,
+  type McpConnectorDTO,
   type ModelId,
   type PriorityLevel,
   type WorkerActorId,
@@ -30,7 +34,7 @@ import {
 } from '../shared/types';
 import { formatBytes } from '../shared/format';
 
-type SettingsTab = 'general' | 'agents' | 'compute' | 'data';
+type SettingsTab = 'general' | 'agents' | 'connectors' | 'compute' | 'data';
 
 interface AdminSettingsModalProps {
   open: boolean;
@@ -41,6 +45,7 @@ interface AdminSettingsModalProps {
   displayName: string;
   settings: WorkspaceSettingsDTO;
   agentOverrides: Partial<Record<ActorId, AgentOverrideDTO>>;
+  mcpConnectors: McpConnectorDTO[];
   taskCount: number;
   doneCount: number;
   messageCount: number;
@@ -48,6 +53,14 @@ interface AdminSettingsModalProps {
   onSaveSettings: (nextDisplayName: string, nextSettings: WorkspaceSettingsDTO) => Promise<void>;
   onSaveAgentOverride: (override: AgentOverrideDTO) => Promise<void>;
   onResetAgentOverride: (actorId: ActorId) => Promise<void>;
+  onSaveMcpConnector: (connector: McpConnectorDTO) => Promise<void>;
+  onToggleMcpConnectorEnabled: (connectorId: string, enabled: boolean) => Promise<void>;
+  onUpdateMcpConnectorScope: (
+    connectorId: string,
+    agentScopeMode: McpAgentScopeMode,
+    scopedActors: ActorId[],
+  ) => Promise<void>;
+  onDeleteMcpConnector: (connectorId: string) => Promise<void>;
   onResetConversation: () => Promise<void>;
   onClearDoneTasks: () => Promise<void>;
   onSeedBoard: () => Promise<void>;
@@ -57,6 +70,7 @@ interface AdminSettingsModalProps {
 const TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: 'general', label: 'General' },
   { id: 'agents', label: 'Agents' },
+  { id: 'connectors', label: 'Connectors' },
   { id: 'compute', label: 'Compute' },
   { id: 'data', label: 'Data & Access' },
 ];
@@ -138,6 +152,7 @@ export function AdminSettingsModal({
   displayName,
   settings,
   agentOverrides,
+  mcpConnectors,
   taskCount,
   doneCount,
   messageCount,
@@ -145,6 +160,10 @@ export function AdminSettingsModal({
   onSaveSettings,
   onSaveAgentOverride,
   onResetAgentOverride,
+  onSaveMcpConnector,
+  onToggleMcpConnectorEnabled,
+  onUpdateMcpConnectorScope,
+  onDeleteMcpConnector,
   onResetConversation,
   onClearDoneTasks,
   onSeedBoard,
@@ -966,10 +985,142 @@ export function AdminSettingsModal({
                         />
                       </div>
                     )}
+
+                    {/* Per-agent External MCP Connectors scoping */}
+                    <div className="pt-4 border-t border-[#E2E5E9]">
+                      <div className="flex items-baseline justify-between gap-2 mb-2">
+                        <div>
+                          <div className="text-[13px] font-medium text-[#111318]">
+                            External MCP connectors
+                          </div>
+                          <p className="text-[12px] text-[#6B7280] mt-0.5">
+                            Choose which enabled HTTP MCP servers {baseActor.name} can invoke.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isAgentDirty) {
+                              setPendingNav({ type: 'tab', tab: 'connectors' });
+                              return;
+                            }
+                            closeAgentEditor();
+                            setActiveTab('connectors');
+                          }}
+                          className="text-[12px] font-medium text-[#1D4ED8] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Manage connectors
+                        </button>
+                      </div>
+
+                      {mcpConnectors.length === 0 ? (
+                        <div className="rounded-md border border-dashed border-[#D1D5DB] bg-[#F8F9FA] px-3.5 py-3 flex items-center justify-between gap-3">
+                          <span className="text-[12.5px] text-[#6B7280] inline-flex items-center gap-2">
+                            <Plug className="w-3.5 h-3.5 text-[#9CA3AF]" />
+                            No online MCP connectors added yet.
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-[#E2E5E9] border border-[#E2E5E9] rounded-md bg-white">
+                          {mcpConnectors.map((connector) => {
+                            const allActorsList: ActorId[] = ['elena', ...WORKER_IDS];
+                            const assigned =
+                              connector.agentScopeMode === 'all' ||
+                              connector.scopedActors.includes(editingActorId);
+                            const handleToggleForAgent = async () => {
+                              const currentActors =
+                                connector.agentScopeMode === 'all'
+                                  ? [...allActorsList]
+                                  : [...connector.scopedActors];
+                              const nextActors = assigned
+                                ? currentActors.filter((id) => id !== editingActorId)
+                                : Array.from(new Set([...currentActors, editingActorId]));
+                              const nextMode: McpAgentScopeMode =
+                                nextActors.length === allActorsList.length ? 'all' : 'selected';
+                              try {
+                                await onUpdateMcpConnectorScope(
+                                  connector.id,
+                                  nextMode,
+                                  nextMode === 'all' ? [] : nextActors,
+                                );
+                              } catch (err) {
+                                setSaveState('error');
+                                setSaveError(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Could not update connector scope.',
+                                );
+                              }
+                            };
+
+                            return (
+                              <div
+                                key={connector.id}
+                                className="px-3.5 py-2.5 flex items-center justify-between gap-3"
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span className="text-[13px] font-medium text-[#111318] truncate">
+                                      {connector.name}
+                                    </span>
+                                    <span
+                                      className={`text-[11px] font-medium whitespace-nowrap ${
+                                        connector.enabled ? 'text-[#16A34A]' : 'text-[#6B7280]'
+                                      }`}
+                                    >
+                                      {connector.enabled ? 'Enabled' : 'Disabled workspace-wide'}
+                                    </span>
+                                  </div>
+                                  <p className="text-[11.5px] font-mono text-[#6B7280] truncate">
+                                    {connector.allowedTools.length} allowed{' '}
+                                    {connector.allowedTools.length === 1 ? 'tool' : 'tools'} ·{' '}
+                                    {connector.writePolicy === 'confirm'
+                                      ? 'Write approval required'
+                                      : connector.writePolicy === 'block'
+                                        ? 'Read-only'
+                                        : 'Writes allowed'}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={assigned}
+                                  aria-label={`Allow ${baseActor.name} to use ${connector.name}`}
+                                  disabled={!connector.enabled}
+                                  onClick={() => void handleToggleForAgent()}
+                                  className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                                    assigned
+                                      ? 'bg-[#1D4ED8] border-[#1D4ED8]'
+                                      : 'bg-[#E5E7EB] border-[#D1D5DB]'
+                                  }`}
+                                >
+                                  <span
+                                    className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                                      assigned ? 'translate-x-4' : 'translate-x-0'
+                                    }`}
+                                  />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
               );
             })()}
+
+            {/* TAB: CONNECTORS */}
+            {activeTab === 'connectors' && (
+              <McpConnectorsPanel
+                connectors={mcpConnectors}
+                getIdToken={getIdToken}
+                onSaveConnector={onSaveMcpConnector}
+                onToggleConnectorEnabled={onToggleMcpConnectorEnabled}
+                onDeleteConnector={onDeleteMcpConnector}
+              />
+            )}
 
             {/* TAB: COMPUTE */}
             {activeTab === 'compute' && (
@@ -1269,18 +1420,20 @@ export function AdminSettingsModal({
             >
               Close
             </button>
-            <button
-              type="button"
-              disabled={saving || !isDirty}
-              onClick={handleSave}
-              className="min-h-[42px] sm:min-h-0 px-4 py-2 text-[13px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-sm transition-colors cursor-pointer disabled:opacity-45 whitespace-nowrap"
-            >
-              {saving
-                ? 'Saving…'
-                : editingActorId
-                ? `Save ${ACTOR_ROSTER[editingActorId].name}`
-                : 'Save changes'}
-            </button>
+            {activeTab !== 'connectors' && (
+              <button
+                type="button"
+                disabled={saving || !isDirty}
+                onClick={handleSave}
+                className="min-h-[42px] sm:min-h-0 px-4 py-2 text-[13px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-sm transition-colors cursor-pointer disabled:opacity-45 whitespace-nowrap"
+              >
+                {saving
+                  ? 'Saving…'
+                  : editingActorId
+                  ? `Save ${ACTOR_ROSTER[editingActorId].name}`
+                  : 'Save changes'}
+              </button>
+            )}
           </div>
         </div>
       </div>

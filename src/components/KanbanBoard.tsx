@@ -17,6 +17,7 @@ interface KanbanBoardProps {
   tasks: StoredTask[];
   totalTaskCount: number;
   activeWorkerTaskIds: Record<string, WorkerActorId>;
+  pendingApprovalTaskIds?: Set<string>;
   liveStreams: Record<string, string>;
   hasActiveFilters: boolean;
   loading: boolean;
@@ -57,6 +58,7 @@ export function KanbanBoard({
   tasks,
   totalTaskCount,
   activeWorkerTaskIds,
+  pendingApprovalTaskIds,
   liveStreams,
   hasActiveFilters,
   loading,
@@ -347,6 +349,7 @@ export function KanbanBoard({
 
                       const isInterrupted =
                         columnId === 'in_progress' && !isRunning && task.assigneeId !== 'none';
+                      const needsApproval = Boolean(pendingApprovalTaskIds?.has(task.id));
 
                       return (
                         <motion.div
@@ -365,11 +368,13 @@ export function KanbanBoard({
                         >
                           <div
                             className={`bg-white border rounded-xl transition-colors group ${
-                              isRunning
-                                ? 'border-[#93C5FD]'
-                                : isInterrupted
-                                  ? 'border-[#FCD34D]'
-                                  : 'border-[#E2E5E9] hover:border-[#CBD5E1]'
+                              needsApproval
+                                ? 'border-[#D97706]'
+                                : isRunning
+                                  ? 'border-[#93C5FD]'
+                                  : isInterrupted
+                                    ? 'border-[#FCD34D]'
+                                    : 'border-[#E2E5E9] hover:border-[#CBD5E1]'
                             }`}
                           >
                             <button
@@ -419,13 +424,19 @@ export function KanbanBoard({
                               )}
 
                               {/* Live execution status */}
-                              {(isRunning || (liveCaption && columnId !== 'backlog')) && (
+                              {(needsApproval || isRunning || (liveCaption && columnId !== 'backlog')) && (
                                 <p
                                   className={`mt-2.5 text-[11.5px] leading-snug line-clamp-2 ${
-                                    isRunning ? 'font-mono font-medium text-[#1D4ED8]' : 'text-[#475569]'
+                                    needsApproval
+                                      ? 'font-medium text-[#D97706]'
+                                      : isRunning
+                                        ? 'font-mono font-medium text-[#1D4ED8]'
+                                        : 'text-[#475569]'
                                   }`}
                                 >
-                                  {liveCaption}
+                                  {needsApproval
+                                    ? 'Approval required · Open card to review action'
+                                    : liveCaption}
                                 </p>
                               )}
 

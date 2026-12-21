@@ -28,12 +28,19 @@ const TaskInspectorDrawer = lazy(() =>
   import('./components/TaskModals').then((m) => ({ default: m.TaskInspectorDrawer })),
 );
 import { auth, db, googleProvider, testConnection } from './lib/firebase';
+import {
+  fetchMcpStatus,
+  openMcpOAuthPopup,
+  resolveMcpApproval,
+  startMcpOAuth,
+} from './lib/mcpApi';
 import { streamSsePost } from './lib/sse';
 import {
   appendTaskLog,
   clearChiefConversation,
   createTaskDoc,
   deleteAgentOverride,
+  deleteMcpConnector,
   deleteTaskDoc,
   ensureUserProfile,
   loadChunkedCheckpoint,
@@ -41,13 +48,17 @@ import {
   saveAgentOverride,
   saveChiefMessage,
   saveChunkedCheckpoint,
+  saveMcpConnector,
   saveWorkspaceSettings,
   seedSampleBoard,
+  toggleMcpConnectorEnabled,
+  updateMcpConnectorScope,
   updateProfileDisplayName,
   updateTaskAssignment,
   updateTaskDetails,
   updateTaskProgress,
   type StoredAgentOverride,
+  type StoredMcpConnector,
   type StoredMessage,
   type StoredProfile,
   type StoredSettings,
@@ -60,6 +71,7 @@ import {
   COLUMN_LABELS,
   COLUMN_ORDER,
   DEFAULT_WORKSPACE_SETTINGS,
+  MCP_VALIDATION_LIMITS,
   MODEL_CATALOG,
   VALIDATION_LIMITS,
   type ActorId,
@@ -68,12 +80,43 @@ import {
   type BoardTaskDTO,
   type ChiefBoardMutation,
   type ColumnId,
+  type McpAgentScopeMode,
+  type McpApprovalAction,
+  type McpApprovalRequestEvent,
+  type McpConnectorDTO,
+  type McpDriftEvent,
+  type McpStepUpEvent,
   type ModelId,
   type PriorityLevel,
   type WorkerActorId,
   type WorkerReportDTO,
   type WorkspaceSettingsDTO,
 } from './shared/types';
+
+function toMcpConnectorDTO(c: StoredMcpConnector): McpConnectorDTO {
+  return {
+    id: c.id,
+    name: c.name,
+    slug: c.slug,
+    url: c.url,
+    enabled: Boolean(c.enabled),
+    authType: c.authType,
+    oauthClientId: c.oauthClientId ?? '',
+    oauthScope: c.oauthScope ?? '',
+    oauthRegistrationMode: c.oauthRegistrationMode ?? 'none',
+    headerNames: Array.isArray(c.headerNames) ? c.headerNames : [],
+    agentScopeMode: c.agentScopeMode ?? 'all',
+    scopedActors: Array.isArray(c.scopedActors) ? c.scopedActors : [],
+    writePolicy: c.writePolicy ?? 'confirm',
+    allowedTools: Array.isArray(c.allowedTools) ? c.allowedTools : [],
+    pinnedHashes: c.pinnedHashes ?? {},
+    discoveredTools: Array.isArray(c.discoveredTools) ? c.discoveredTools : [],
+    negotiatedProtocolVersion: c.negotiatedProtocolVersion ?? '',
+    serverName: c.serverName ?? '',
+    serverVersion: c.serverVersion ?? '',
+    lastDiscoveredAt: c.lastDiscoveredAt ?? null,
+  };
+}
 
 function toBoardTaskDTO(t: StoredTask): BoardTaskDTO {
   return {
@@ -165,6 +208,10 @@ export default function App() {
   const settingsRef = useRef<WorkspaceSettingsDTO>(DEFAULT_WORKSPACE_SETTINGS);
   const [agentOverrides, setAgentOverrides] = useState<Partial<Record<ActorId, AgentOverrideDTO>>>({});
   const agentOverridesRef = useRef<Partial<Record<ActorId, AgentOverrideDTO>>>({});
+  const [mcpConnectors, setMcpConnectors] = useState<StoredMcpConnector[]>([]);
+  const mcpConnectorsRef = useRef<McpConnectorDTO[]>([]);
+  const [pendingMcpApprovals, setPendingMcpApprovals] = useState<McpApprovalRequestEvent[]>([]);
+  const [pendingMcpStepUps, setPendingMcpStepUps] = useState<McpStepUpEvent[]>([]);
 
   useEffect(() => {
     settingsRef.current = workspaceSettings;
@@ -173,6 +220,10 @@ export default function App() {
   useEffect(() => {
     agentOverridesRef.current = agentOverrides;
   }, [agentOverrides]);
+
+  useEffect(() => {
+    mcpConnectorsRef.current = mcpConnectors.map(toMcpConnectorDTO);
+  }, [mcpConnectors]);
 
   // Synced Firestore workspace data
   const [tasks, setTasks] = useState<StoredTask[]>([]);
@@ -306,6 +357,9 @@ export default function App() {
         setProfile(null);
         setWorkspaceSettings(DEFAULT_WORKSPACE_SETTINGS);
         setAgentOverrides({});
+        setMcpConnectors([]);
+        setPendingMcpApprovals([]);
+        setPendingMcpStepUps([]);
         setTasks([]);
         setMessages([]);
         setLoadingBoard(false);
@@ -459,12 +513,36 @@ export default function App() {
       },
     );
 
+    const connectorsPath = `users/${uid}/mcpConnectors`;
+    const connectorsQuery = query(
+      collection(db, 'users', uid, 'mcpConnectors'),
+      where('ownerId', '==', uid),
+      limit(MCP_VALIDATION_LIMITS.maxConnectorsPerUser),
+    );
+    const unsubConnectors = onSnapshot(
+      connectorsQuery,
+      (snap) => {
+        const rows: StoredMcpConnector[] = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<StoredMcpConnector, 'id'>),
+          }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        setMcpConnectors(rows);
+      },
+      (error) => {
+        console.error(`Firestore listener error (${connectorsPath}):`, error);
+        pushToast('error', 'Could not sync MCP connectors.');
+      },
+    );
+
     return () => {
       active = false;
       unsubTasks();
       unsubMsgs();
       unsubSettings();
       unsubAgents();
+      unsubConnectors();
     };
   }, [authReady, uid, user, pushToast]);
 
@@ -549,6 +627,7 @@ export default function App() {
             boardTasks: tasksRef.current.map(toBoardTaskDTO),
             model: settingsRef.current.workerModel,
             agentOverrides: agentOverridesRef.current,
+            mcpConnectors: mcpConnectorsRef.current,
           },
           async (event) => {
             const type = event.type;
@@ -643,6 +722,76 @@ export default function App() {
               bumpTaskLogRefresh(taskSnapshot.id);
             } else if (type === 'deliverable' && typeof event.deliverable === 'string') {
               deliverableCaptured = event.deliverable;
+            } else if (type === 'mcp_approval' && event.approval) {
+              const approval = event.approval as McpApprovalRequestEvent;
+              setPendingMcpApprovals((prev) => [
+                ...prev.filter((item) => item.approvalId !== approval.approvalId),
+                approval,
+              ]);
+              setLiveCaptions((prev) => ({
+                ...prev,
+                [taskSnapshot.id]: `Approval needed: ${approval.connectorName} · ${approval.toolName}`,
+              }));
+              pushToast(
+                'info',
+                `${ACTOR_ROSTER[actorId].name} needs approval for ${approval.connectorName} (${taskSnapshot.code}).`,
+              );
+            } else if (type === 'mcp_progress') {
+              const connName = String(event.connectorName ?? 'MCP');
+              const msg =
+                typeof event.message === 'string' && event.message.trim()
+                  ? event.message.trim()
+                  : typeof event.progress === 'number' && typeof event.total === 'number' && event.total > 0
+                    ? `${Math.round((event.progress / event.total) * 100)}%`
+                    : `Running ${String(event.toolName ?? 'tool')}…`;
+              setLiveCaptions((prev) => ({
+                ...prev,
+                [taskSnapshot.id]: `${connName}: ${msg}`.slice(0, 120),
+              }));
+            } else if (type === 'mcp_step_up' && event.stepUp) {
+              const stepUp = event.stepUp as McpStepUpEvent;
+              const enriched: McpStepUpEvent = { ...stepUp, taskId: stepUp.taskId ?? taskSnapshot.id };
+              setPendingMcpStepUps((prev) => [
+                ...prev.filter(
+                  (s) =>
+                    !(s.connectorId === enriched.connectorId && s.taskId === enriched.taskId),
+                ),
+                enriched,
+              ]);
+              pushToast(
+                'info',
+                `${stepUp.connectorName} needs additional OAuth scope (${stepUp.requiredScope || 'step-up'}).`,
+              );
+            } else if (type === 'mcp_drift' && event.drift) {
+              const drift = event.drift as McpDriftEvent;
+              const toolList = drift.quarantinedTools.slice(0, 3).join(', ');
+              pushToast(
+                'error',
+                `${drift.connectorName} schema changed — quarantined ${toolList}. Re-discover in Connectors.`,
+              );
+              await appendTaskLog(uid, taskSnapshot.id, {
+                actorId,
+                kind: 'error',
+                title: `MCP schema drift: ${drift.connectorName}`,
+                detail: `Quarantined tools pending re-approval: ${drift.quarantinedTools.join(', ')}`,
+              });
+              bumpTaskLogRefresh(taskSnapshot.id);
+            } else if (type === 'mcp_tool') {
+              const connName = String(event.connectorName ?? 'MCP');
+              const toolName = String(event.toolName ?? 'tool');
+              const outcome = String(event.outcome ?? 'ok');
+              const detail = String(event.detail ?? '');
+              const durationMs = Number(event.durationMs ?? 0);
+              await appendTaskLog(uid, taskSnapshot.id, {
+                actorId,
+                kind: outcome === 'error' || outcome === 'denied' ? 'error' : 'tool',
+                title: `${connName}: ${toolName}`,
+                detail: `${outcome}${detail ? ` · ${detail}` : ''}${durationMs > 0 ? ` (${durationMs}ms)` : ''}`.slice(
+                  0,
+                  1000,
+                ),
+              });
+              bumpTaskLogRefresh(taskSnapshot.id);
             } else if (type === 'error') {
               hadError = true;
               errorMessage = String(event.message ?? 'Agent run failed.');
@@ -831,6 +980,9 @@ export default function App() {
           delete next[taskSnapshot.id];
           return next;
         });
+        setPendingMcpApprovals((prev) =>
+          prev.filter((item) => item.taskId !== taskSnapshot.id),
+        );
       }
     },
     [uid, user, enqueueWorkerReport, pushToast, bumpTaskLogRefresh],
@@ -948,6 +1100,7 @@ export default function App() {
                 lastDateKey: lastDateKeyRef.current,
                 settings: settingsRef.current,
                 agentOverrides: agentOverridesRef.current,
+                mcpConnectors: mcpConnectorsRef.current,
               }
             : {
                 kind: 'human',
@@ -958,6 +1111,7 @@ export default function App() {
                 lastDateKey: lastDateKeyRef.current,
                 settings: settingsRef.current,
                 agentOverrides: agentOverridesRef.current,
+                mcpConnectors: mcpConnectorsRef.current,
               },
           async (event) => {
             const type = event.type;
@@ -1135,6 +1289,45 @@ export default function App() {
                   }
                 }
               }
+            } else if (type === 'mcp_approval' && event.approval) {
+              const approval = event.approval as McpApprovalRequestEvent;
+              setPendingMcpApprovals((prev) => [
+                ...prev.filter((item) => item.approvalId !== approval.approvalId),
+                approval,
+              ]);
+            } else if (type === 'mcp_progress') {
+              const connName = String(event.connectorName ?? 'MCP');
+              const msg =
+                typeof event.message === 'string' && event.message.trim()
+                  ? event.message.trim()
+                  : `Running ${String(event.toolName ?? 'tool')}…`;
+              setChiefActiveTools((prev) => {
+                const label = `${connName}: ${msg}`.slice(0, 96);
+                return prev[prev.length - 1] === label ? prev : [...prev.slice(-7), label];
+              });
+            } else if (type === 'mcp_step_up' && event.stepUp) {
+              const stepUp = event.stepUp as McpStepUpEvent;
+              setPendingMcpStepUps((prev) => [
+                ...prev.filter((s) => !(s.connectorId === stepUp.connectorId && !s.taskId)),
+                { ...stepUp, taskId: undefined },
+              ]);
+              pushToast(
+                'info',
+                `${stepUp.connectorName} requires additional OAuth scope (${stepUp.requiredScope || 'step-up'}).`,
+              );
+            } else if (type === 'mcp_drift' && event.drift) {
+              const drift = event.drift as McpDriftEvent;
+              pushToast(
+                'error',
+                `${drift.connectorName} schema changed — quarantined ${drift.quarantinedTools.slice(0, 3).join(', ')}. Re-discover in Connectors.`,
+              );
+            } else if (type === 'mcp_tool') {
+              const connName = String(event.connectorName ?? 'MCP');
+              const toolName = String(event.toolName ?? 'tool');
+              const outcome = String(event.outcome ?? 'ok');
+              const label = `MCP ${connName}: ${toolName} (${outcome})`;
+              setChiefActiveTools((prev) => [...prev.slice(-7), label]);
+              actionSummaries.push(label);
             } else if (type === 'error') {
               hadError = true;
               errMsg = String(event.message ?? 'Chief of Staff request failed.');
@@ -1258,10 +1451,11 @@ export default function App() {
         setChiefBusy(false);
         setChiefStreamText('');
         setChiefActiveTools([]);
+        setPendingMcpApprovals((prev) => prev.filter((item) => Boolean(item.taskId)));
         scheduleReportDrain();
       }
     },
-    [uid, user, dispatchWorkerAgent, scheduleReportDrain],
+    [uid, user, dispatchWorkerAgent, scheduleReportDrain, pushToast],
   );
 
   useEffect(() => {
@@ -1453,6 +1647,86 @@ export default function App() {
     return user.getIdToken();
   }, [user]);
 
+  const handleRespondMcpApproval = useCallback(
+    async (approvalId: string, action: McpApprovalAction, reason?: string) => {
+      const token = await handleGetIdToken();
+      await resolveMcpApproval(token, { approvalId, action, reason });
+      setPendingMcpApprovals((prev) => prev.filter((item) => item.approvalId !== approvalId));
+    },
+    [handleGetIdToken],
+  );
+
+  const handleAuthorizeMcpStepUp = useCallback(
+    async (connectorId: string, requiredScope: string) => {
+      const connector = mcpConnectorsRef.current.find((c) => c.id === connectorId);
+      if (!connector) {
+        throw new Error('Connector was removed. Re-add it in Admin Settings → Connectors.');
+      }
+      const token = await handleGetIdToken();
+      const started = await startMcpOAuth(token, {
+        connectorId: connector.id,
+        url: connector.url,
+        oauthClientId: connector.oauthClientId || undefined,
+        oauthScope: connector.oauthScope || undefined,
+        extraScopes: requiredScope || undefined,
+      });
+      const popupResult = await openMcpOAuthPopup({
+        authorizeUrl: started.authorizeUrl,
+        connectorId: connector.id,
+        checkConnectedAfterClose: async () => {
+          const freshToken = await handleGetIdToken();
+          const st = await fetchMcpStatus(freshToken, [
+            { id: connector.id, authType: connector.authType },
+          ]);
+          return st.connectors[connector.id]?.state === 'connected';
+        },
+      });
+      if (!popupResult.ok) {
+        throw new Error(popupResult.error || 'Step-up authorization did not complete.');
+      }
+      setPendingMcpStepUps((prev) => prev.filter((s) => s.connectorId !== connectorId));
+      pushToast('success', `Authorized additional permissions for ${connector.name}.`);
+    },
+    [handleGetIdToken, pushToast],
+  );
+
+  const handleDismissMcpStepUp = useCallback((connectorId: string) => {
+    setPendingMcpStepUps((prev) => prev.filter((s) => s.connectorId !== connectorId));
+  }, []);
+
+  const mcpConnectorDTOs = useMemo(
+    () => mcpConnectors.map(toMcpConnectorDTO),
+    [mcpConnectors],
+  );
+
+  const chiefPendingApprovals = useMemo(
+    () => pendingMcpApprovals.filter((a) => !a.taskId),
+    [pendingMcpApprovals],
+  );
+
+  const chiefPendingStepUps = useMemo(
+    () => pendingMcpStepUps.filter((s) => !s.taskId),
+    [pendingMcpStepUps],
+  );
+
+  const selectedTaskPendingApprovals = useMemo(
+    () => (selectedTask ? pendingMcpApprovals.filter((a) => a.taskId === selectedTask.id) : []),
+    [pendingMcpApprovals, selectedTask],
+  );
+
+  const selectedTaskPendingStepUps = useMemo(
+    () => (selectedTask ? pendingMcpStepUps.filter((s) => s.taskId === selectedTask.id) : []),
+    [pendingMcpStepUps, selectedTask],
+  );
+
+  const pendingApprovalTaskIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const a of pendingMcpApprovals) {
+      if (a.taskId) ids.add(a.taskId);
+    }
+    return ids;
+  }, [pendingMcpApprovals]);
+
   const effectiveChiefModelId: ModelId =
     agentOverrides.elena?.model && agentOverrides.elena.model !== 'default'
       ? agentOverrides.elena.model
@@ -1603,6 +1877,7 @@ export default function App() {
               tasks={filteredTasks}
               totalTaskCount={tasks.length}
               activeWorkerTaskIds={activeWorkerTaskIds}
+              pendingApprovalTaskIds={pendingApprovalTaskIds}
               liveStreams={liveCaptions}
               hasActiveFilters={hasActiveFilters}
               loading={loadingBoard}
@@ -1649,6 +1924,11 @@ export default function App() {
               draftPrompt={chiefDraft}
               chiefModelLabel={chiefModelLabel}
               chiefRoleLabel={chiefRoleLabel}
+              pendingApprovals={chiefPendingApprovals}
+              pendingStepUps={chiefPendingStepUps}
+              onRespondMcpApproval={handleRespondMcpApproval}
+              onAuthorizeMcpStepUp={handleAuthorizeMcpStepUp}
+              onDismissMcpStepUp={handleDismissMcpStepUp}
               onDraftChange={setChiefDraft}
               onSend={handleSendToChief}
               onRetryLast={
@@ -1695,6 +1975,11 @@ export default function App() {
                   draftPrompt={chiefDraft}
                   chiefModelLabel={chiefModelLabel}
                   chiefRoleLabel={chiefRoleLabel}
+                  pendingApprovals={chiefPendingApprovals}
+                  pendingStepUps={chiefPendingStepUps}
+                  onRespondMcpApproval={handleRespondMcpApproval}
+                  onAuthorizeMcpStepUp={handleAuthorizeMcpStepUp}
+                  onDismissMcpStepUp={handleDismissMcpStepUp}
                   onDraftChange={setChiefDraft}
                   onSend={handleSendToChief}
                   onRetryLast={
@@ -1746,6 +2031,7 @@ export default function App() {
             displayName={profile?.displayName || user.displayName || 'Workspace Owner'}
             settings={workspaceSettings}
             agentOverrides={agentOverrides}
+            mcpConnectors={mcpConnectorDTOs}
             taskCount={tasks.length}
             doneCount={tasks.filter((t) => t.column === 'done').length}
             messageCount={messages.length}
@@ -1769,6 +2055,22 @@ export default function App() {
                 delete next[actorId];
                 return next;
               });
+            }}
+            onSaveMcpConnector={async (connector) => {
+              await saveMcpConnector(user.uid, connector);
+            }}
+            onToggleMcpConnectorEnabled={async (connectorId, enabled) => {
+              await toggleMcpConnectorEnabled(user.uid, connectorId, enabled);
+            }}
+            onUpdateMcpConnectorScope={async (
+              connectorId: string,
+              agentScopeMode: McpAgentScopeMode,
+              scopedActors: ActorId[],
+            ) => {
+              await updateMcpConnectorScope(user.uid, connectorId, agentScopeMode, scopedActors);
+            }}
+            onDeleteMcpConnector={async (connectorId) => {
+              await deleteMcpConnector(user.uid, connectorId);
             }}
             onResetConversation={async () => {
               await clearChiefConversation(user.uid);
@@ -1799,6 +2101,7 @@ export default function App() {
                 workspace: profile?.displayName || user.displayName || 'Dispatch',
                 settings: workspaceSettings,
                 agentOverrides,
+                mcpConnectors: mcpConnectorDTOs,
                 tasks: tasks.map(toBoardTaskDTO),
                 messages: messages.map((m) => ({
                   role: m.role,
@@ -1852,6 +2155,11 @@ export default function App() {
             onUpdateDetails={handleUpdateTaskDetails}
             onStopWorker={handleStopWorker}
             onResumeWorker={handleResumeWorker}
+            pendingApprovals={selectedTaskPendingApprovals}
+            pendingStepUps={selectedTaskPendingStepUps}
+            onRespondMcpApproval={handleRespondMcpApproval}
+            onAuthorizeMcpStepUp={handleAuthorizeMcpStepUp}
+            onDismissMcpStepUp={handleDismissMcpStepUp}
             onDelete={async (taskId) => {
               try {
                 await deleteTaskDoc(user.uid, taskId);

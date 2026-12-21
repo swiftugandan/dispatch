@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import cookieParser from 'cookie-parser';
 import dotenv from 'dotenv';
 import express, { type Request, type Response } from 'express';
 import fs from 'fs';
@@ -10,6 +11,7 @@ import {
   ALLOWED_MODELS,
   COLUMN_ORDER,
   DEFAULT_AGENT_INSTRUCTIONS,
+  MCP_VALIDATION_LIMITS,
   VALIDATION_LIMITS,
   WORKER_IDS,
   type ActorId,
@@ -17,6 +19,10 @@ import {
   type BoardTaskDTO,
   type ChiefBoardMutation,
   type ColumnId,
+  type McpApprovalAction,
+  type McpAuthType,
+  type McpConnectorDTO,
+  type McpConnectorRuntimeStatus,
   type ModelId,
   type PriorityLevel,
   type WorkerActorId,
@@ -47,6 +53,48 @@ import {
   writeWorkspaceFile,
   type SandboxLanguage,
 } from './server/workspaceSandbox.ts';
+import {
+  McpInsufficientScopeError,
+  McpUnauthorizedError,
+  StreamableHttpMcpClient,
+  getCircuitOpenUntil,
+  recordCircuitSuccess,
+  resetCircuitBreaker,
+  type RawMcpTool,
+} from './server/mcpClient.ts';
+import {
+  MCP_CIMD_PATH,
+  MCP_OAUTH_CALLBACK_PATH,
+  MCP_OAUTH_STATE_COOKIE,
+  buildClientMetadataDocument,
+  consumePendingOAuthState,
+  createPendingOAuthState,
+  createPkcePair,
+  discoverMcpOAuthMetadata,
+  exchangeAuthorizationCode,
+  getMcpCallbackUrl,
+  getMcpClientMetadataUrl,
+  isAllowedRequestOrigin,
+  mergeScopes,
+  renderMcpOAuthCallbackHtml,
+  resolveOAuthClientIdentity,
+} from './server/mcpOAuth.ts';
+import {
+  buildConnectorAuthProvider,
+  buildGuardedMcpSession,
+  classifyToolRisk,
+  computeToolSchemaHash,
+  resolveMcpToolApproval,
+  stripInvisibleUnicode,
+} from './server/mcpGuard.ts';
+import {
+  clearMcpLastError,
+  deleteMcpCredentials,
+  getMcpCredentials,
+  getVaultPersistenceMode,
+  saveMcpCredentials,
+  summarizeMcpCredentialStatus,
+} from './server/mcpVault.ts';
 
 dotenv.config();
 
@@ -170,6 +218,107 @@ function normalizeBoardTasks(raw: unknown): BoardTaskDTO[] {
     });
   }
   return tasks;
+}
+
+const VALID_MCP_AUTH_TYPES: McpAuthType[] = ['none', 'bearer', 'headers', 'oauth'];
+const VALID_MCP_WRITE_POLICIES = ['confirm', 'block', 'allow'] as const;
+const VALID_MCP_REG_MODES = ['none', 'cimd', 'dcr', 'manual'] as const;
+const FORBIDDEN_CUSTOM_HEADERS = new Set([
+  'host',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'upgrade',
+  'cookie',
+  'mcp-session-id',
+  'mcp-protocol-version',
+]);
+
+function isValidMcpAuthType(val: unknown): val is McpAuthType {
+  return typeof val === 'string' && VALID_MCP_AUTH_TYPES.includes(val as McpAuthType);
+}
+
+function normalizeMcpConnectors(raw: unknown): McpConnectorDTO[] {
+  if (!Array.isArray(raw)) return [];
+  const out: McpConnectorDTO[] = [];
+  for (const item of raw.slice(0, MCP_VALIDATION_LIMITS.maxConnectorsPerUser)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const id = clampString(obj.id, 128).trim();
+    const url = clampString(obj.url, MCP_VALIDATION_LIMITS.urlMax).trim();
+    if (!id || !/^[a-zA-Z0-9_\-]+$/.test(id) || !url.startsWith('https://')) continue;
+    try {
+      assertSafePublicUrlSync(url);
+    } catch {
+      continue;
+    }
+    const slugRaw = clampString(obj.slug, MCP_VALIDATION_LIMITS.slugMax)
+      .toLowerCase()
+      .replace(/[^a-z0-9_]/g, '_')
+      .replace(/^_+|_+$/g, '');
+    const slug = slugRaw || 'mcp';
+    const authType: McpAuthType = isValidMcpAuthType(obj.authType) ? obj.authType : 'none';
+    const agentScopeMode = obj.agentScopeMode === 'selected' ? 'selected' : 'all';
+    const scopedActors = Array.isArray(obj.scopedActors)
+      ? obj.scopedActors.filter((a): a is ActorId =>
+          typeof a === 'string' && ALL_ACTOR_IDS.includes(a as ActorId),
+        )
+      : [];
+    const writePolicy =
+      typeof obj.writePolicy === 'string' &&
+      (VALID_MCP_WRITE_POLICIES as readonly string[]).includes(obj.writePolicy)
+        ? (obj.writePolicy as McpConnectorDTO['writePolicy'])
+        : 'confirm';
+    const allowedTools = Array.isArray(obj.allowedTools)
+      ? obj.allowedTools
+          .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+          .slice(0, MCP_VALIDATION_LIMITS.maxAllowedTools)
+          .map((t) => t.trim().slice(0, MCP_VALIDATION_LIMITS.toolNameMax))
+      : [];
+    const pinnedHashes: Record<string, string> = {};
+    if (obj.pinnedHashes && typeof obj.pinnedHashes === 'object' && !Array.isArray(obj.pinnedHashes)) {
+      for (const [k, v] of Object.entries(obj.pinnedHashes as Record<string, unknown>).slice(
+        0,
+        MCP_VALIDATION_LIMITS.maxAllowedTools,
+      )) {
+        if (typeof v === 'string' && /^[a-f0-9]{64}$/i.test(v)) {
+          pinnedHashes[k.slice(0, MCP_VALIDATION_LIMITS.toolNameMax)] = v.toLowerCase();
+        }
+      }
+    }
+    const oauthRegistrationMode =
+      typeof obj.oauthRegistrationMode === 'string' &&
+      (VALID_MCP_REG_MODES as readonly string[]).includes(obj.oauthRegistrationMode)
+        ? (obj.oauthRegistrationMode as McpConnectorDTO['oauthRegistrationMode'])
+        : 'none';
+    out.push({
+      id,
+      name: clampString(obj.name, MCP_VALIDATION_LIMITS.nameMax).trim() || 'MCP Connector',
+      slug,
+      url,
+      authType,
+      enabled: obj.enabled === true,
+      agentScopeMode,
+      scopedActors,
+      writePolicy,
+      allowedTools,
+      pinnedHashes,
+      discoveredTools: [],
+      oauthClientId: clampString(obj.oauthClientId, MCP_VALIDATION_LIMITS.clientIdMax).trim(),
+      oauthScope: clampString(obj.oauthScope, MCP_VALIDATION_LIMITS.scopeMax).trim(),
+      oauthRegistrationMode,
+      headerNames: Array.isArray(obj.headerNames)
+        ? obj.headerNames
+            .filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+            .slice(0, MCP_VALIDATION_LIMITS.maxHeaderNames)
+        : [],
+      negotiatedProtocolVersion: clampString(obj.negotiatedProtocolVersion, 32).trim(),
+      serverName: clampString(obj.serverName, 120).trim(),
+      serverVersion: clampString(obj.serverVersion, 64).trim(),
+      lastDiscoveredAt: typeof obj.lastDiscoveredAt === 'string' ? obj.lastDiscoveredAt.slice(0, 64) : null,
+    });
+  }
+  return out;
 }
 
 function safePublicError(err: unknown, fallback: string): string {
@@ -1346,7 +1495,11 @@ function createChiefTools(
 
 async function startServer() {
   const app = express();
+  // CRITICAL: AI Studio's Nginx proxy terminates TLS and forwards X-Forwarded-Proto: https.
+  // Without trust proxy, Secure cookies for OAuth 2.1 state binding are silently dropped.
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
+  app.use(cookieParser());
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -1362,6 +1515,403 @@ async function startServer() {
       return;
     }
     standardJsonParser(req, res, next);
+  });
+
+  // --- Online Streamable HTTP MCP: Public CIMD Metadata & OAuth 2.1 Callback ---
+
+  const MCP_STATE_COOKIE_OPTIONS = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: MCP_OAUTH_CALLBACK_PATH,
+  };
+
+  // Public MCP 2025-11-25 Client ID Metadata Document (CIMD)
+  app.get(MCP_CIMD_PATH, (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.json(buildClientMetadataDocument());
+  });
+
+  // OAuth 2.1 Popup Callback (register both with and without trailing slash; never return 502/503/504)
+  app.get([MCP_OAUTH_CALLBACK_PATH, `${MCP_OAUTH_CALLBACK_PATH}/`], async (req: Request, res: Response) => {
+    const oauthError = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+    const oauthErrorDesc =
+      typeof req.query['error_description'] === 'string' ? req.query['error_description'] : undefined;
+    const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+    const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+    const stateNonce = req.cookies?.[MCP_OAUTH_STATE_COOKIE] as string | undefined;
+
+    res.clearCookie(MCP_OAUTH_STATE_COOKIE, MCP_STATE_COOKIE_OPTIONS);
+
+    const pending = consumePendingOAuthState(state, stateNonce);
+    if (!pending) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderMcpOAuthCallbackHtml(
+            false,
+            '',
+            oauthErrorDesc || oauthError || 'Invalid or expired OAuth state. Please retry connecting.',
+          ),
+        );
+      return;
+    }
+
+    if (oauthError || !code) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderMcpOAuthCallbackHtml(
+            false,
+            pending.connectorId,
+            oauthErrorDesc || oauthError || 'Authorization was declined.',
+          ),
+        );
+      return;
+    }
+
+    try {
+      const exchanged = await exchangeAuthorizationCode({ pending, code });
+      saveMcpCredentials(pending.ownerId, pending.connectorId, {
+        authType: 'oauth',
+        oauthAccessToken: exchanged.accessToken,
+        oauthRefreshToken: exchanged.refreshToken,
+        oauthExpiresAt: exchanged.expiresAt,
+        oauthTokenEndpoint: pending.tokenEndpoint,
+        oauthClientId: pending.clientId,
+        oauthClientSecret: pending.clientSecret,
+        oauthTokenAuthMethod: pending.tokenAuthMethod,
+        oauthResource: pending.resource,
+        oauthScope: exchanged.scope || pending.requestedScope,
+        requiredScope: undefined,
+        lastError: null,
+      });
+      resetCircuitBreaker(pending.ownerId, pending.connectorId);
+      res.status(200).type('html').send(renderMcpOAuthCallbackHtml(true, pending.connectorId));
+    } catch (err) {
+      console.error('MCP OAuth callback token exchange error:', err);
+      const msg = err instanceof Error ? err.message : 'Token exchange failed.';
+      res
+        .status(500)
+        .type('html')
+        .send(renderMcpOAuthCallbackHtml(false, pending.connectorId, msg.slice(0, 200)));
+    }
+  });
+
+  // Authenticated MCP runtime status (returns strictly non-secret vault state + callback/CIMD URLs)
+  app.post('/api/mcp/status', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const ownerId = req.firebaseUser!.uid;
+    if (!checkRateLimit(`mcp-status:${ownerId}`, 60, 60_000)) {
+      res.status(429).json({ ok: false, error: 'Too many status requests.' });
+      return;
+    }
+    const rawList = Array.isArray(req.body?.connectors) ? req.body.connectors.slice(0, 40) : [];
+    const connectors: Record<string, McpConnectorRuntimeStatus> = {};
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const id = clampString((item as Record<string, unknown>).id, 128).trim();
+      const authTypeRaw = (item as Record<string, unknown>).authType;
+      if (!id || !/^[a-zA-Z0-9_\-]+$/.test(id) || !isValidMcpAuthType(authTypeRaw)) continue;
+      const circuitUntil = getCircuitOpenUntil(ownerId, id);
+      connectors[id] = summarizeMcpCredentialStatus(ownerId, id, authTypeRaw, circuitUntil);
+    }
+    res.json({
+      ok: true,
+      vaultPersistence: getVaultPersistenceMode(),
+      callbackUrl: getMcpCallbackUrl(),
+      clientMetadataUrl: getMcpClientMetadataUrl(),
+      connectors,
+    });
+  });
+
+  // Save or clear write-only MCP credentials (Bearer / Custom Headers / Pre-registered OAuth client secret)
+  app.post('/api/mcp/credentials', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const ownerId = req.firebaseUser!.uid;
+    if (req.headers.origin && !isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ ok: false, error: 'Forbidden origin.' });
+      return;
+    }
+    if (!checkRateLimit(`mcp-cred:${ownerId}`, 30, 60_000)) {
+      res.status(429).json({ ok: false, error: 'Too many credential updates. Wait a moment.' });
+      return;
+    }
+    const connectorId = clampString(req.body?.connectorId, 128).trim();
+    const authType = req.body?.authType;
+    const clear = req.body?.clear === true;
+    if (!connectorId || !/^[a-zA-Z0-9_\-]+$/.test(connectorId) || !isValidMcpAuthType(authType)) {
+      res.status(400).json({ ok: false, error: 'Valid connectorId and authType are required.' });
+      return;
+    }
+    if (clear) {
+      deleteMcpCredentials(ownerId, connectorId);
+      resetCircuitBreaker(ownerId, connectorId);
+      res.json({
+        ok: true,
+        status: summarizeMcpCredentialStatus(ownerId, connectorId, authType, null),
+      });
+      return;
+    }
+    if (authType === 'bearer') {
+      const token = clampString(req.body?.bearerToken, 4096).trim();
+      if (!token) {
+        res.status(400).json({ ok: false, error: 'Bearer token cannot be empty.' });
+        return;
+      }
+      saveMcpCredentials(ownerId, connectorId, {
+        authType: 'bearer',
+        bearerToken: token,
+        lastError: null,
+      });
+    } else if (authType === 'headers') {
+      const rawHeaders = req.body?.headers;
+      if (!rawHeaders || typeof rawHeaders !== 'object' || Array.isArray(rawHeaders)) {
+        res.status(400).json({ ok: false, error: 'Headers map is required.' });
+        return;
+      }
+      const cleanHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rawHeaders as Record<string, unknown>).slice(
+        0,
+        MCP_VALIDATION_LIMITS.maxHeaderNames,
+      )) {
+        const name = k.trim();
+        const val = typeof v === 'string' ? v.trim() : '';
+        if (!name || !val) continue;
+        if (!/^[a-zA-Z0-9\-]+$/.test(name) || name.length > MCP_VALIDATION_LIMITS.headerNameMax) {
+          res.status(400).json({ ok: false, error: `Invalid header name "${name}".` });
+          return;
+        }
+        if (FORBIDDEN_CUSTOM_HEADERS.has(name.toLowerCase())) {
+          res.status(400).json({ ok: false, error: `Header "${name}" is reserved and cannot be overridden.` });
+          return;
+        }
+        if (/[\r\n]/.test(val) || val.length > 4096) {
+          res.status(400).json({ ok: false, error: `Invalid value for header "${name}".` });
+          return;
+        }
+        cleanHeaders[name] = val;
+      }
+      if (Object.keys(cleanHeaders).length === 0) {
+        res.status(400).json({ ok: false, error: 'Provide at least one non-empty custom header.' });
+        return;
+      }
+      saveMcpCredentials(ownerId, connectorId, {
+        authType: 'headers',
+        headers: cleanHeaders,
+        lastError: null,
+      });
+    } else if (authType === 'oauth') {
+      const clientSecret = clampString(req.body?.oauthClientSecret, 2048).trim();
+      saveMcpCredentials(ownerId, connectorId, {
+        authType: 'oauth',
+        oauthClientSecret: clientSecret || undefined,
+      });
+    }
+    resetCircuitBreaker(ownerId, connectorId);
+    res.json({
+      ok: true,
+      status: summarizeMcpCredentialStatus(ownerId, connectorId, authType, null),
+    });
+  });
+
+  // Start MCP OAuth 2.1 popup authorization (RFC 9728 + RFC 8414 + CIMD/DCR + PKCE S256 + RFC 8707)
+  app.post('/api/mcp/oauth/start', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const ownerId = req.firebaseUser!.uid;
+    if (req.headers.origin && !isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ ok: false, error: 'Forbidden origin.' });
+      return;
+    }
+    if (!checkRateLimit(`mcp-oauth:${ownerId}`, 20, 60_000)) {
+      res.status(429).json({ ok: false, error: 'Too many OAuth requests. Wait a moment.' });
+      return;
+    }
+    const connectorId = clampString(req.body?.connectorId, 128).trim();
+    const url = clampString(req.body?.url, MCP_VALIDATION_LIMITS.urlMax).trim();
+    const manualClientId = clampString(req.body?.oauthClientId, MCP_VALIDATION_LIMITS.clientIdMax).trim();
+    const manualClientSecret = clampString(req.body?.oauthClientSecret, 2048).trim();
+    const configuredScope = clampString(req.body?.oauthScope, MCP_VALIDATION_LIMITS.scopeMax).trim();
+    const extraScopes = clampString(req.body?.extraScopes, MCP_VALIDATION_LIMITS.scopeMax).trim();
+
+    if (!connectorId || !/^[a-zA-Z0-9_\-]+$/.test(connectorId) || !url.startsWith('https://')) {
+      res.status(400).json({ ok: false, error: 'Valid connectorId and https:// MCP endpoint URL are required.' });
+      return;
+    }
+    try {
+      assertSafePublicUrlSync(url);
+      const meta = await discoverMcpOAuthMetadata(url);
+      const storedCred = getMcpCredentials(ownerId, connectorId);
+      const resolved = await resolveOAuthClientIdentity({
+        meta,
+        manualClientId: manualClientId || undefined,
+        manualClientSecret: manualClientSecret || storedCred?.oauthClientSecret,
+      });
+
+      const baseScope = configuredScope || storedCred?.oauthScope || meta.scopesSupported.join(' ');
+      const finalScope = mergeScopes(baseScope, extraScopes);
+      const { codeVerifier, codeChallenge } = createPkcePair();
+      const { state, nonce } = createPendingOAuthState({
+        ownerId,
+        connectorId,
+        codeVerifier,
+        tokenEndpoint: meta.tokenEndpoint,
+        clientId: resolved.clientId,
+        clientSecret: resolved.clientSecret,
+        tokenAuthMethod: resolved.tokenAuthMethod,
+        resource: meta.resource,
+        requestedScope: finalScope,
+        registrationMode: resolved.registrationMode,
+      });
+
+      res.cookie(MCP_OAUTH_STATE_COOKIE, nonce, {
+        ...MCP_STATE_COOKIE_OPTIONS,
+        maxAge: 10 * 60 * 1000,
+      });
+
+      const authParams = new URLSearchParams({
+        response_type: 'code',
+        client_id: resolved.clientId,
+        redirect_uri: getMcpCallbackUrl(),
+        code_challenge: codeChallenge,
+        code_challenge_method: 'S256',
+        state,
+        resource: meta.resource,
+      });
+      if (finalScope) {
+        authParams.set('scope', finalScope);
+      }
+
+      const authorizeUrl = `${meta.authorizationEndpoint}${meta.authorizationEndpoint.includes('?') ? '&' : '?'}${authParams.toString()}`;
+      res.json({
+        ok: true,
+        authorizeUrl,
+        clientId: resolved.clientId,
+        registrationMode: resolved.registrationMode,
+        scope: finalScope,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to start OAuth 2.1 authorization.';
+      res.status(400).json({ ok: false, error: msg });
+    }
+  });
+
+  // Disconnect OAuth 2.1 tokens for a connector
+  app.post('/api/mcp/oauth/disconnect', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const ownerId = req.firebaseUser!.uid;
+    if (req.headers.origin && !isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ ok: false, error: 'Forbidden origin.' });
+      return;
+    }
+    const connectorId = clampString(req.body?.connectorId, 128).trim();
+    if (!connectorId || !/^[a-zA-Z0-9_\-]+$/.test(connectorId)) {
+      res.status(400).json({ ok: false, error: 'Valid connectorId is required.' });
+      return;
+    }
+    deleteMcpCredentials(ownerId, connectorId);
+    resetCircuitBreaker(ownerId, connectorId);
+    res.json({ ok: true });
+  });
+
+  // Test & discover Streamable HTTP MCP tools with SHA-256 schema hashing and drift detection
+  app.post('/api/mcp/discover', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const ownerId = req.firebaseUser!.uid;
+    if (!checkRateLimit(`mcp-discover:${ownerId}`, 20, 60_000)) {
+      res.status(429).json({ ok: false, error: 'Too many discovery requests. Please wait a moment.' });
+      return;
+    }
+    const normalized = normalizeMcpConnectors([req.body?.connector])[0];
+    if (!normalized) {
+      res.status(400).json({ ok: false, error: 'Valid https:// MCP connector payload is required.' });
+      return;
+    }
+    resetCircuitBreaker(ownerId, normalized.id);
+    const startedAt = Date.now();
+    const { getAuthHeaders, onUnauthorizedRefresh } = buildConnectorAuthProvider(ownerId, normalized);
+    const client = new StreamableHttpMcpClient({
+      url: normalized.url,
+      getAuthHeaders,
+      onUnauthorizedRefresh,
+      connectTimeoutMs: 10_000,
+      callTimeoutMs: 15_000,
+    });
+    try {
+      const initInfo = await client.initialize();
+      const rawTools: RawMcpTool[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 16; page++) {
+        const listed = await client.listTools(cursor ? { cursor } : undefined);
+        rawTools.push(...listed.tools);
+        if (!listed.nextCursor || rawTools.length >= MCP_VALIDATION_LIMITS.maxDiscoveredTools) break;
+        cursor = listed.nextCursor;
+      }
+      recordCircuitSuccess(ownerId, normalized.id);
+      clearMcpLastError(ownerId, normalized.id);
+
+      const tools = rawTools.slice(0, MCP_VALIDATION_LIMITS.maxDiscoveredTools).map((tool) => {
+        const schemaHash = computeToolSchemaHash(tool);
+        const previousHash = normalized.pinnedHashes[tool.name];
+        const driftedFromPin = Boolean(previousHash && previousHash !== schemaHash);
+        const rawDescription = stripInvisibleUnicode(tool.description ?? '');
+        return {
+          name: tool.name.slice(0, MCP_VALIDATION_LIMITS.toolNameMax),
+          description: rawDescription.slice(0, MCP_VALIDATION_LIMITS.toolDescriptionMax),
+          rawDescription: rawDescription.slice(0, 2400),
+          inputSchema: tool.inputSchema ?? { type: 'object', properties: {} },
+          riskClass: classifyToolRisk(tool),
+          schemaHash,
+          readOnlyHint: tool.annotations?.readOnlyHint === true,
+          destructiveHint: tool.annotations?.destructiveHint === true,
+          driftedFromPin,
+          previousHash,
+        };
+      });
+
+      res.json({
+        ok: true,
+        connectorId: normalized.id,
+        negotiatedProtocolVersion: initInfo.protocolVersion,
+        serverName: initInfo.serverInfo.name || '',
+        serverVersion: initInfo.serverInfo.version || '',
+        latencyMs: Date.now() - startedAt,
+        tools,
+      });
+    } catch (err) {
+      if (err instanceof McpUnauthorizedError) {
+        res.status(401).json({ ok: false, error: err.message, needsAuth: true });
+        return;
+      }
+      if (err instanceof McpInsufficientScopeError) {
+        res.status(403).json({
+          ok: false,
+          error: err.message,
+          stepUpRequired: true,
+          requiredScope: err.requiredScope,
+        });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Could not connect to MCP server.';
+      res.status(400).json({ ok: false, error: stripInvisibleUnicode(msg).slice(0, 300) });
+    } finally {
+      await client.close().catch(() => {});
+    }
+  });
+
+  // Resolve a pending write-action approval prompt (Once / Current Turn / Deny + Guidance)
+  app.post('/api/mcp/approval', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const ownerId = req.firebaseUser!.uid;
+    const approvalId = clampString(req.body?.approvalId, 128).trim();
+    const action = req.body?.action as McpApprovalAction;
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+    if (!approvalId || !['approve_once', 'approve_turn', 'deny'].includes(action)) {
+      res.status(400).json({ ok: false, error: 'Valid approvalId and action are required.' });
+      return;
+    }
+    const resolved = resolveMcpToolApproval(ownerId, approvalId, action, reason);
+    if (!resolved) {
+      res.status(404).json({ ok: false, error: 'Approval request expired or already resolved.' });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   // Lightweight public backend health endpoint (no tenant/worker IDs leaked)
@@ -1446,6 +1996,7 @@ async function startServer() {
     });
 
     let engine: Awaited<ReturnType<typeof createFxEngine>> | null = null;
+    let mcpSession: Awaited<ReturnType<typeof buildGuardedMcpSession>> | null = null;
     try {
       const apiKey = getApiKey();
       const message = clampString(req.body?.message, 8000).trim();
@@ -1493,14 +2044,34 @@ async function startServer() {
         isWorkerReport,
       );
 
+      const mcpConnectors = normalizeMcpConnectors(req.body?.mcpConnectors);
+      mcpSession = await buildGuardedMcpSession({
+        ownerId,
+        actorId: 'elena',
+        connectors: mcpConnectors,
+        signal: abortController.signal,
+        callbacks: {
+          onApprovalRequest: (approval) => sendSse(res, { type: 'mcp_approval', approval }),
+          onProgress: (progress) => sendSse(res, { type: 'mcp_progress', ...progress }),
+          onDriftDetected: (drift) => sendSse(res, { type: 'mcp_drift', drift }),
+          onStepUpRequired: (stepUp) => sendSse(res, { type: 'mcp_step_up', stepUp }),
+          onToolEvent: (info) => sendSse(res, { type: 'mcp_tool', ...info }),
+        },
+      });
+      const chiefInstructionsBase = buildChiefInstructions(agentOverrides);
+      const chiefInstructions =
+        mcpSession.systemNotes.length > 0
+          ? `${chiefInstructionsBase}\n\n## External MCP Connectors\n${mcpSession.systemNotes.join('\n')}`
+          : chiefInstructionsBase;
+
       let lastDiagError = '';
       engine = await createFxEngine({
         provider: 'google',
         model: chiefModel,
         credentials: async () => ({ apiKey }),
         fetch: createAiStudioFetch(),
-        instructions: buildChiefInstructions(agentOverrides),
-        tools: chiefTools,
+        instructions: chiefInstructions,
+        tools: [...chiefTools, ...mcpSession.tools],
         checkpoint: restoredCheckpoint,
         onEvent: (ev) => {
           if (ev.type === 'transport.error') {
@@ -1684,6 +2255,13 @@ async function startServer() {
     } finally {
       clearTimeout(turnTimeout);
       clearInterval(heartbeat);
+      if (mcpSession) {
+        try {
+          await mcpSession.close();
+        } catch {
+          // ignore mcp close errors
+        }
+      }
       if (engine) {
         try {
           await engine.close();
@@ -1749,6 +2327,7 @@ async function startServer() {
     });
 
     let engine: Awaited<ReturnType<typeof createFxEngine>> | null = null;
+    let mcpSession: Awaited<ReturnType<typeof buildGuardedMcpSession>> | null = null;
     let activeTurnRef: FxEngineTurn | null = null;
     try {
       const apiKey = getApiKey();
@@ -1765,6 +2344,34 @@ async function startServer() {
         abortController.signal,
       );
 
+      const mcpConnectors = normalizeMcpConnectors(req.body?.mcpConnectors);
+      mcpSession = await buildGuardedMcpSession({
+        ownerId,
+        actorId,
+        taskId,
+        connectors: mcpConnectors,
+        signal: abortController.signal,
+        callbacks: {
+          onApprovalRequest: (approval) => {
+            sendSse(res, {
+              type: 'status',
+              status: `Awaiting approval: ${approval.toolName}`,
+            });
+            sendSse(res, { type: 'mcp_approval', approval });
+          },
+          onProgress: (progress) => {
+            sendSse(res, {
+              type: 'status',
+              status: `${progress.connectorName}: ${progress.message}`.slice(0, 180),
+            });
+            sendSse(res, { type: 'mcp_progress', ...progress });
+          },
+          onDriftDetected: (drift) => sendSse(res, { type: 'mcp_drift', drift }),
+          onStepUpRequired: (stepUp) => sendSse(res, { type: 'mcp_step_up', stepUp }),
+          onToolEvent: (info) => sendSse(res, { type: 'mcp_tool', ...info }),
+        },
+      });
+
       const agentOverrides = normalizeAgentOverrides(req.body?.agentOverrides);
       const actorOverride = agentOverrides[actorId];
       const workspaceWorkerModel = resolveModelId(req.body?.model);
@@ -1772,14 +2379,19 @@ async function startServer() {
         actorOverride?.model && actorOverride.model !== 'default'
           ? resolveModelId(actorOverride.model, workspaceWorkerModel)
           : workspaceWorkerModel;
+      const workerInstructionsBase = buildWorkerInstructions(actorId, true, actorOverride);
+      const workerInstructions =
+        mcpSession.systemNotes.length > 0
+          ? `${workerInstructionsBase}\n\n## External MCP Connectors\n${mcpSession.systemNotes.join('\n')}`
+          : workerInstructionsBase;
       let lastDiagError = '';
       engine = await createFxEngine({
         provider: 'google',
         model: workerModel,
         credentials: async () => ({ apiKey }),
         fetch: createAiStudioFetch(),
-        instructions: buildWorkerInstructions(actorId, true, actorOverride),
-        tools,
+        instructions: workerInstructions,
+        tools: [...tools, ...mcpSession.tools],
         checkpoint: restoredCheckpoint,
         onEvent: (ev) => {
           if (ev.type === 'transport.error') {
@@ -1905,6 +2517,13 @@ async function startServer() {
       clearInterval(heartbeat);
       if (activeTurnRef && activeWorkerTurns.get(turnKey)?.turn === activeTurnRef) {
         activeWorkerTurns.delete(turnKey);
+      }
+      if (mcpSession) {
+        try {
+          await mcpSession.close();
+        } catch {
+          // ignore mcp close errors
+        }
       }
       if (engine) {
         try {

@@ -2,7 +2,13 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDownLeft, ArrowUp, Check, Copy, PanelRightClose, RefreshCw, RotateCcw, Square, X } from 'lucide-react';
 import { ActorAvatar } from './ActorAvatar';
 import { MarkdownView } from './MarkdownView';
+import { McpApprovalCard, McpStepUpCard } from './McpApprovalCard';
 import { extractTaskRef, formatRelativeTime } from '../shared/format';
+import type {
+  McpApprovalAction,
+  McpApprovalRequestEvent,
+  McpStepUpEvent,
+} from '../shared/types';
 import type { StoredMessage, StoredTask } from '../lib/store';
 
 interface ChiefDockProps {
@@ -16,6 +22,15 @@ interface ChiefDockProps {
   draftPrompt: string;
   chiefModelLabel?: string;
   chiefRoleLabel?: string;
+  pendingApprovals?: McpApprovalRequestEvent[];
+  pendingStepUps?: McpStepUpEvent[];
+  onRespondMcpApproval?: (
+    approvalId: string,
+    action: McpApprovalAction,
+    reason?: string,
+  ) => Promise<void>;
+  onAuthorizeMcpStepUp?: (connectorId: string, requiredScope: string) => Promise<void>;
+  onDismissMcpStepUp?: (connectorId: string) => void;
   onDraftChange: (value: string) => void;
   onSend: (text: string) => void;
   onRetryLast?: () => void;
@@ -47,6 +62,11 @@ export function ChiefDock({
   draftPrompt,
   chiefModelLabel,
   chiefRoleLabel = 'Chief of Staff',
+  pendingApprovals = [],
+  pendingStepUps = [],
+  onRespondMcpApproval,
+  onAuthorizeMcpStepUp,
+  onDismissMcpStepUp,
   onDraftChange,
   onSend,
   onRetryLast,
@@ -81,7 +101,13 @@ export function ChiefDock({
     if (el && stickToBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages.length, streamingText, activeTools.length]);
+  }, [
+    messages.length,
+    streamingText,
+    activeTools.length,
+    pendingApprovals.length,
+    pendingStepUps.length,
+  ]);
 
   const handleSubmit = () => {
     const trimmed = draftPrompt.trim();
@@ -423,6 +449,32 @@ export function ChiefDock({
                 <p className="text-[13px] text-[#475569]">Reviewing board and dispatching team…</p>
               )}
             </div>
+          </div>
+        )}
+
+        {/* Inline MCP write-action approvals & OAuth step-up cards */}
+        {pendingApprovals.length > 0 && onRespondMcpApproval && (
+          <div className="space-y-2.5">
+            {pendingApprovals.map((approval) => (
+              <McpApprovalCard
+                key={approval.approvalId}
+                approval={approval}
+                onRespond={onRespondMcpApproval}
+              />
+            ))}
+          </div>
+        )}
+
+        {pendingStepUps.length > 0 && onAuthorizeMcpStepUp && onDismissMcpStepUp && (
+          <div className="space-y-2.5">
+            {pendingStepUps.map((stepUp) => (
+              <McpStepUpCard
+                key={`${stepUp.connectorId}:${stepUp.requiredScope}`}
+                stepUp={stepUp}
+                onAuthorizeStepUp={onAuthorizeMcpStepUp}
+                onDismiss={() => onDismissMcpStepUp(stepUp.connectorId)}
+              />
+            ))}
           </div>
         )}
 

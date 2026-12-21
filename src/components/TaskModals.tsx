@@ -17,6 +17,7 @@ import {
 import { ActorAvatar } from './ActorAvatar';
 import { ErrorBoundary } from './ErrorBoundary';
 import { MarkdownView } from './MarkdownView';
+import { McpApprovalCard, McpStepUpCard } from './McpApprovalCard';
 import { Select, type SelectOption } from './Select';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import {
@@ -25,6 +26,9 @@ import {
   COLUMN_ORDER,
   VALIDATION_LIMITS,
   type ColumnId,
+  type McpApprovalAction,
+  type McpApprovalRequestEvent,
+  type McpStepUpEvent,
   type PriorityLevel,
   type WorkerActorId,
   type WorkspaceFileEntry,
@@ -227,6 +231,15 @@ interface TaskInspectorDrawerProps {
   onMoveTask: (taskId: string, targetColumn: ColumnId) => Promise<void>;
   onStopWorker?: (taskId: string) => void;
   onResumeWorker?: (task: StoredTask) => void;
+  pendingApprovals?: McpApprovalRequestEvent[];
+  pendingStepUps?: McpStepUpEvent[];
+  onRespondMcpApproval?: (
+    approvalId: string,
+    action: McpApprovalAction,
+    reason?: string,
+  ) => Promise<void>;
+  onAuthorizeMcpStepUp?: (connectorId: string, requiredScope: string) => Promise<void>;
+  onDismissMcpStepUp?: (connectorId: string) => void;
   onUpdateDetails: (
     taskId: string,
     updates: { title: string; description: string; priority: PriorityLevel },
@@ -256,6 +269,11 @@ export function TaskInspectorDrawer({
   onMoveTask,
   onStopWorker,
   onResumeWorker,
+  pendingApprovals = [],
+  pendingStepUps = [],
+  onRespondMcpApproval,
+  onAuthorizeMcpStepUp,
+  onDismissMcpStepUp,
   onUpdateDetails,
   onDelete,
 }: TaskInspectorDrawerProps) {
@@ -663,6 +681,30 @@ export function TaskInspectorDrawer({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto px-4 sm:px-5 py-5 kanban-scroll">
+          {((pendingApprovals.length > 0 && onRespondMcpApproval) ||
+            (pendingStepUps.length > 0 && onAuthorizeMcpStepUp && onDismissMcpStepUp)) && (
+            <div className="mb-5 space-y-2.5">
+              {onRespondMcpApproval &&
+                pendingApprovals.map((approval) => (
+                  <McpApprovalCard
+                    key={approval.approvalId}
+                    approval={approval}
+                    onRespond={onRespondMcpApproval}
+                  />
+                ))}
+              {onAuthorizeMcpStepUp &&
+                onDismissMcpStepUp &&
+                pendingStepUps.map((stepUp) => (
+                  <McpStepUpCard
+                    key={`${stepUp.connectorId}:${stepUp.requiredScope}`}
+                    stepUp={stepUp}
+                    onAuthorizeStepUp={onAuthorizeMcpStepUp}
+                    onDismiss={() => onDismissMcpStepUp(stepUp.connectorId)}
+                  />
+                ))}
+            </div>
+          )}
+
           {activeTab === 'overview' && (
             <div className="space-y-6">
               {/* Assignee & Elena-routed action */}

@@ -225,6 +225,76 @@ service cloud.firestore {
         && data.data.size() <= 450000;
     }
 
+    function isValidMcpConnector(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 60
+        && data.slug is string
+        && data.slug.size() >= 1
+        && data.slug.size() <= 24
+        && data.slug.matches('^[a-z0-9_]+$')
+        && data.url is string
+        && data.url.size() >= 8
+        && data.url.size() <= 500
+        && data.url.matches('^https://.+')
+        && data.authType is string
+        && data.authType in ['none', 'bearer', 'headers', 'oauth']
+        && data.enabled is bool
+        && data.agentScopeMode is string
+        && data.agentScopeMode in ['all', 'selected']
+        && data.scopedActors is list
+        && data.scopedActors.size() <= 5
+        && data.scopedActors.hasOnly(['elena', 'sora', 'marcus', 'devon', 'nadia'])
+        && data.writePolicy is string
+        && data.writePolicy in ['confirm', 'block', 'allow']
+        && data.allowedTools is list
+        && data.allowedTools.size() <= 100
+        && (data.allowedTools.size() == 0 || (data.allowedTools[0] is string && data.allowedTools[0].size() >= 1 && data.allowedTools[0].size() <= 128))
+        && data.pinnedHashes is map
+        && data.pinnedHashes.size() <= 100
+        && data.discoveredTools is list
+        && data.discoveredTools.size() <= 100
+        && (data.discoveredTools.size() == 0 || (
+          data.discoveredTools[0] is map
+          && data.discoveredTools[0].keys().hasAll(['name', 'description', 'riskClass', 'schemaHash', 'readOnlyHint', 'destructiveHint'])
+          && data.discoveredTools[0].keys().hasOnly(['name', 'description', 'riskClass', 'schemaHash', 'readOnlyHint', 'destructiveHint'])
+          && data.discoveredTools[0].name is string
+          && data.discoveredTools[0].name.size() >= 1
+          && data.discoveredTools[0].name.size() <= 128
+          && data.discoveredTools[0].description is string
+          && data.discoveredTools[0].description.size() <= 600
+          && data.discoveredTools[0].riskClass is string
+          && data.discoveredTools[0].riskClass in ['read', 'write', 'destructive']
+          && data.discoveredTools[0].schemaHash is string
+          && data.discoveredTools[0].schemaHash.size() <= 64
+          && data.discoveredTools[0].readOnlyHint is bool
+          && data.discoveredTools[0].destructiveHint is bool
+        ))
+        && data.oauthClientId is string
+        && data.oauthClientId.size() <= 256
+        && data.oauthScope is string
+        && data.oauthScope.size() <= 400
+        && data.oauthRegistrationMode is string
+        && data.oauthRegistrationMode in ['none', 'cimd', 'dcr', 'manual']
+        && data.headerNames is list
+        && data.headerNames.size() <= 12
+        && (data.headerNames.size() == 0 || (data.headerNames[0] is string && data.headerNames[0].size() >= 1 && data.headerNames[0].size() <= 64))
+        && data.negotiatedProtocolVersion is string
+        && data.negotiatedProtocolVersion.size() <= 32
+        && data.serverName is string
+        && data.serverName.size() <= 120
+        && data.serverVersion is string
+        && data.serverVersion.size() <= 64
+        && data.lastDiscoveredAt is string
+        && data.lastDiscoveredAt.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- User Profile & Seed Sentinel ---
     match /users/{userId}/profile/{docId} {
       allow get: if isOwner(userId) && isValidId(userId) && isValidId(docId);
@@ -444,6 +514,63 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/users/$(userId)/checkpoints/$(sessionKey)).data.ownerId == request.auth.uid;
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(sessionKey) && isValidId(chunkId);
       }
+    }
+
+    // --- Online Streamable HTTP MCP Connectors (Metadata Only, Zero Secrets) ---
+    match /users/{userId}/mcpConnectors/{connectorId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(connectorId);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(connectorId)
+        && isValidMcpConnector(incoming(), userId)
+        && incoming().keys().hasAll([
+          'ownerId', 'name', 'slug', 'url', 'authType', 'enabled',
+          'agentScopeMode', 'scopedActors', 'writePolicy',
+          'allowedTools', 'pinnedHashes', 'discoveredTools',
+          'oauthClientId', 'oauthScope', 'oauthRegistrationMode',
+          'headerNames', 'negotiatedProtocolVersion', 'serverName',
+          'serverVersion', 'lastDiscoveredAt', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'name', 'slug', 'url', 'authType', 'enabled',
+          'agentScopeMode', 'scopedActors', 'writePolicy',
+          'allowedTools', 'pinnedHashes', 'discoveredTools',
+          'oauthClientId', 'oauthScope', 'oauthRegistrationMode',
+          'headerNames', 'negotiatedProtocolVersion', 'serverName',
+          'serverVersion', 'lastDiscoveredAt', 'createdAt', 'updatedAt'
+        ])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(connectorId)
+        && isValidMcpConnector(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Toggle workspace enablement
+          incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'updatedAt']) ||
+          // Action: Update per-agent scoping from Agents tab
+          incoming().diff(existing()).affectedKeys().hasOnly(['agentScopeMode', 'scopedActors', 'updatedAt']) ||
+          // Action: Update allowlist, schema pins, or discovery catalog
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'allowedTools', 'pinnedHashes', 'discoveredTools',
+            'negotiatedProtocolVersion', 'serverName', 'serverVersion',
+            'lastDiscoveredAt', 'updatedAt'
+          ]) ||
+          // Action: Full connector configuration edit
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'slug', 'url', 'authType', 'enabled',
+            'agentScopeMode', 'scopedActors', 'writePolicy',
+            'allowedTools', 'pinnedHashes', 'discoveredTools',
+            'oauthClientId', 'oauthScope', 'oauthRegistrationMode',
+            'headerNames', 'negotiatedProtocolVersion', 'serverName',
+            'serverVersion', 'lastDiscoveredAt', 'updatedAt'
+          ])
+        );
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(connectorId);
     }
   }
 }

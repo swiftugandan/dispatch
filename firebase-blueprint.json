@@ -360,6 +360,130 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "McpConnector": {
+      "title": "McpConnector",
+      "description": "Owner-scoped non-secret configuration, agent scoping, allowlist, and cryptographic SHA-256 tool schema pins for an online Streamable HTTP MCP connector. Never stores tokens or secrets.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "pattern": "^[a-z0-9_]+$"
+        },
+        "url": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 500,
+          "pattern": "^https://.+"
+        },
+        "authType": {
+          "type": "string",
+          "enum": ["none", "bearer", "headers", "oauth"]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "agentScopeMode": {
+          "type": "string",
+          "enum": ["all", "selected"]
+        },
+        "scopedActors": {
+          "type": "array",
+          "description": "Up to 5 actor IDs from ['elena', 'sora', 'marcus', 'devon', 'nadia']."
+        },
+        "writePolicy": {
+          "type": "string",
+          "enum": ["confirm", "block", "allow"]
+        },
+        "allowedTools": {
+          "type": "array",
+          "description": "Up to 100 allowlisted MCP tool names."
+        },
+        "pinnedHashes": {
+          "type": "object",
+          "description": "Map of allowlisted tool names to 64-char hex SHA-256 schema fingerprints."
+        },
+        "discoveredTools": {
+          "type": "array",
+          "description": "Up to 100 compact discovered tool summaries (name, description, riskClass, schemaHash, hints)."
+        },
+        "oauthClientId": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "oauthScope": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "oauthRegistrationMode": {
+          "type": "string",
+          "enum": ["none", "cimd", "dcr", "manual"]
+        },
+        "headerNames": {
+          "type": "array",
+          "description": "Up to 12 custom header key names (values are stored strictly server-side)."
+        },
+        "negotiatedProtocolVersion": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "serverName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "serverVersion": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "lastDiscoveredAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "slug",
+        "url",
+        "authType",
+        "enabled",
+        "agentScopeMode",
+        "scopedActors",
+        "writePolicy",
+        "allowedTools",
+        "pinnedHashes",
+        "discoveredTools",
+        "oauthClientId",
+        "oauthScope",
+        "oauthRegistrationMode",
+        "headerNames",
+        "negotiatedProtocolVersion",
+        "serverName",
+        "serverVersion",
+        "lastDiscoveredAt",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -394,6 +518,10 @@
     "/users/{userId}/agents/{actorId}": {
       "schema": { "$ref": "#/entities/AgentOverride" },
       "description": "Per-agent custom role, specialty, instructions, and optional model override."
+    },
+    "/users/{userId}/mcpConnectors/{connectorId}": {
+      "schema": { "$ref": "#/entities/McpConnector" },
+      "description": "Owner-scoped non-secret metadata, scoping, allowlists, and SHA-256 tool schema pins for online Streamable HTTP MCP connectors."
     }
   }
 }

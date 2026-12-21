@@ -125,13 +125,13 @@ export function assertSafePublicUrlSync(rawUrl: string): URL {
   return parsed;
 }
 
-interface ResolvedPublicTarget {
+export interface ResolvedPublicTarget {
   url: URL;
   pinnedAddress: string;
   pinnedFamily: 4 | 6;
 }
 
-async function resolveSafePublicTarget(rawUrl: string): Promise<ResolvedPublicTarget> {
+export async function resolveSafePublicTarget(rawUrl: string): Promise<ResolvedPublicTarget> {
   const parsed = assertSafePublicUrlSync(rawUrl);
   const host = parsed.hostname.replace(/^\[|\]$/g, '');
   const literalFamily = net.isIP(host);
