@@ -298,6 +298,48 @@ export function createAgentActivities(deps: AgentActivityDeps) {
               }
             }, 700);
 
+            // Publish sandbox files while the turn is still running so the Files tab fills in.
+            // Syncs run in the background, at most one at a time and at most once per interval;
+            // `flush` waits for the last one and runs a final sync so no change is left behind.
+            const session = sandboxSession;
+            if (!session) throw new Error('Sandbox session is not open.');
+            const MID_TURN_SYNC_INTERVAL_MS = 3000;
+            let syncInFlight: Promise<unknown> | null = null;
+            let syncTimer: ReturnType<typeof setTimeout> | null = null;
+            let lastSyncStartedAt = 0;
+            let syncFailureLogged = false;
+            const runMidTurnSync = () => {
+              syncTimer = null;
+              if (syncInFlight) return;
+              lastSyncStartedAt = Date.now();
+              syncInFlight = session
+                .syncToObjectStore()
+                .catch((syncErr) => {
+                  if (syncFailureLogged) return;
+                  syncFailureLogged = true;
+                  log.warn('workspace_sync_failed', { error: syncErr });
+                })
+                .finally(() => {
+                  syncInFlight = null;
+                });
+            };
+            const requestMidTurnSync = () => {
+              if (syncTimer) return;
+              const wait = Math.max(0, lastSyncStartedAt + MID_TURN_SYNC_INTERVAL_MS - Date.now());
+              syncTimer = setTimeout(runMidTurnSync, wait);
+            };
+            const flushWorkspaceSync = async (): Promise<string[]> => {
+              if (syncTimer) {
+                clearTimeout(syncTimer);
+                syncTimer = null;
+              }
+              await syncInFlight;
+              return session.syncToObjectStore().catch((syncErr) => {
+                log.warn('workspace_sync_failed', { error: syncErr });
+                return [] as string[];
+              });
+            };
+
             let streamedText = '';
             for await (const event of turn) {
               if (event.type === 'text_delta') {
@@ -320,6 +362,7 @@ export function createAgentActivities(deps: AgentActivityDeps) {
                   content: event.content?.slice(0, 800) ?? '',
                   isError: event.isError,
                 });
+                requestMidTurnSync();
               }
             }
 
@@ -340,9 +383,7 @@ export function createAgentActivities(deps: AgentActivityDeps) {
               log.warn('checkpoint_save_failed', { error: cpErr });
             }
 
-            const workspaceFiles = await sandboxSession
-              .syncToObjectStore()
-              .catch(() => [] as string[]);
+            const workspaceFiles = await flushWorkspaceSync();
 
             const pendingApproval = mcpSession.getPendingPauseApproval();
             if (pauseRequestedForApproval && pendingApproval) {

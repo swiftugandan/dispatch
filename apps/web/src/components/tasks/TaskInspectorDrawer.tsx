@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Trash2, X } from 'lucide-react';
 import { McpApprovalCard, McpStepUpCard } from '../McpApprovalCard';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
@@ -102,6 +102,21 @@ export function TaskInspectorDrawer({
     setDeleting(false);
   }, [activeTaskId]);
 
+  // While a run is active, keep the file list current even when this tab did not start the run.
+  // Polled refreshes are silent (no spinner or error reset) and skipped while a request is
+  // pending or the browser tab is hidden.
+  const silentFilesRefreshRef = useRef(false);
+  const filesRequestPendingRef = useRef(false);
+  useEffect(() => {
+    if (!isRunning || activeTab !== 'files') return;
+    const timer = window.setInterval(() => {
+      if (document.hidden || filesRequestPendingRef.current) return;
+      silentFilesRefreshRef.current = true;
+      setFilesRefreshTick((n) => n + 1);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [isRunning, activeTab]);
+
   const filesLogKey = activeTab === 'files' ? logRefreshKey : 0;
   useEffect(() => {
     if (!activeTaskId) {
@@ -111,8 +126,13 @@ export function TaskInspectorDrawer({
     }
     if (activeTab !== 'files') return;
     let cancelled = false;
-    setLoadingFiles(true);
-    setFilesError(null);
+    const silent = silentFilesRefreshRef.current;
+    silentFilesRefreshRef.current = false;
+    filesRequestPendingRef.current = true;
+    if (!silent) {
+      setLoadingFiles(true);
+      setFilesError(null);
+    }
     (async () => {
       try {
         const resp = await fetch(`/api/workspace/${encodeURIComponent(activeTaskId)}/files`, {
@@ -129,11 +149,12 @@ export function TaskInspectorDrawer({
           setWsMaxBytes(data.maxBytes);
         }
       } catch (err) {
-        if (!cancelled) {
+        if (!cancelled && !silent) {
           setFilesError(err instanceof Error ? err.message : 'Could not load workspace files.');
         }
       } finally {
-        if (!cancelled) setLoadingFiles(false);
+        filesRequestPendingRef.current = false;
+        if (!cancelled && !silent) setLoadingFiles(false);
       }
     })();
     return () => {
