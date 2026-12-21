@@ -6,3 +6,4 @@ export * from './schemas.js';
 export * from './errors.js';
 export * from './sandbox.js';
 export * from './workflows.js';
+export * from './runEventLog.js';

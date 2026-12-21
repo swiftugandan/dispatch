@@ -5,8 +5,8 @@ import {
   type LocalUser,
   type StoredTask,
 } from '../store';
-import { formatWorkerToolStart, isConfigOrAuthError, toBoardTaskDTO } from '../workspaceHelpers';
-import { formatTokenCount, getEffectiveActorRole } from '@dispatch/contracts';
+import { isConfigOrAuthError, toBoardTaskDTO } from '../workspaceHelpers';
+import { formatTokenCount, formatWorkerToolStart, getEffectiveActorRole } from '@dispatch/contracts';
 import {
   ACTOR_ROSTER,
   VALIDATION_LIMITS,
@@ -108,7 +108,8 @@ export async function runWorkerExecution(params: RunWorkerExecutionParams): Prom
       } else if (type === 'tool_start') {
         const name = String(event.name ?? 'tool');
         const inputObj = event.input as Record<string, unknown> | undefined;
-        const { label, detail } = formatWorkerToolStart(name, inputObj);
+        // The worker persists the activity-log entry for this event; the tab only reflects it.
+        const { label } = formatWorkerToolStart(name, inputObj);
         if (name === 'submit_deliverable' && typeof inputObj?.summary === 'string') {
           submittedSummary = inputObj.summary.trim();
         } else if (name === 'write_file' && typeof inputObj?.path === 'string') {
@@ -117,21 +118,9 @@ export async function runWorkerExecution(params: RunWorkerExecutionParams): Prom
           createdFiles.add(inputObj.filename.trim());
         }
         setCaption(taskSnapshot.id, label);
-        await appendTaskLog(uid, taskSnapshot.id, {
-          actorId,
-          kind: 'tool',
-          title: label.slice(0, 120),
-          detail: detail.slice(0, 1000),
-        });
         bumpTaskLogRefresh(taskSnapshot.id);
       } else if (type === 'steered' && typeof event.text === 'string') {
         setCaption(taskSnapshot.id, 'Adjusted direction from Elena');
-        await appendTaskLog(uid, taskSnapshot.id, {
-          actorId: 'elena',
-          kind: 'status',
-          title: 'Mid-run steering applied',
-          detail: event.text.slice(0, 1000),
-        });
         bumpTaskLogRefresh(taskSnapshot.id);
       } else if (type === 'deliverable' && typeof event.deliverable === 'string') {
         deliverableCaptured = event.deliverable;
@@ -171,38 +160,8 @@ export async function runWorkerExecution(params: RunWorkerExecutionParams): Prom
           'error',
           `${drift.connectorName} schema changed — quarantined ${toolList}. Re-discover in Connectors.`,
         );
-        await appendTaskLog(uid, taskSnapshot.id, {
-          actorId,
-          kind: 'error',
-          title: `MCP schema drift: ${drift.connectorName}`,
-          detail: `Quarantined tools pending re-approval: ${drift.quarantinedTools.join(', ')}`,
-        });
         bumpTaskLogRefresh(taskSnapshot.id);
       } else if (type === 'mcp_tool') {
-        const connName = String(event.connectorName ?? 'MCP');
-        const toolName = String(event.toolName ?? 'tool');
-        const outcome = String(event.outcome ?? 'ok');
-        const detail = String(event.detail ?? '');
-        const durationMs = Number(event.durationMs ?? 0);
-        const hashPrefix =
-          typeof event.schemaHashPrefix === 'string' && event.schemaHashPrefix.trim()
-            ? event.schemaHashPrefix.trim()
-            : '';
-        const parts = [
-          outcome,
-          hashPrefix ? `pin ${hashPrefix}` : '',
-          detail,
-          durationMs > 0 ? `${durationMs}ms` : '',
-        ].filter(Boolean);
-        await appendTaskLog(uid, taskSnapshot.id, {
-          actorId,
-          kind:
-            outcome === 'error' || outcome === 'denied' || outcome === 'blocked'
-              ? 'error'
-              : 'tool',
-          title: `${connName}: ${toolName}`,
-          detail: parts.join(' · ').slice(0, 1000),
-        });
         bumpTaskLogRefresh(taskSnapshot.id);
       } else if (type === 'error') {
         hadError = true;
