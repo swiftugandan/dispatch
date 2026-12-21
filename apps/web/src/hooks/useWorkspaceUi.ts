@@ -5,7 +5,8 @@ import { COLUMN_ORDER, type ActorId, type PriorityLevel } from '@dispatch/contra
 
 export const WORKSPACE_PATH = '/workspace';
 
-const isWorkspacePath = () => window.location.pathname.replace(/\/+$/, '') === WORKSPACE_PATH;
+const normalizedPath = () => window.location.pathname.replace(/\/+$/, '') || '/';
+const isWorkspacePath = () => normalizedPath() === WORKSPACE_PATH;
 
 export function useWorkspaceUi(options: {
   isAuthenticated: boolean;
@@ -18,12 +19,13 @@ export function useWorkspaceUi(options: {
   // The URL is the source of truth: "/" is the landing page and "/workspace" is the board,
   // so a browser refresh stays on the page the user was viewing.
   const [showLanding, setShowLandingState] = useState(() => !isWorkspacePath());
-  const setShowLanding = useCallback((next: boolean) => {
+  const setShowLanding = useCallback((next: boolean, opts?: { replace?: boolean }) => {
     setShowLandingState(next);
     const target = next ? '/' : WORKSPACE_PATH;
-    if (window.location.pathname !== target) {
-      window.history.pushState(null, '', target);
-    }
+    if (normalizedPath() === target) return;
+    // `replace` is for redirects, so Back does not return to a page that would redirect again.
+    if (opts?.replace) window.history.replaceState(null, '', target);
+    else window.history.pushState(null, '', target);
   }, []);
   useEffect(() => {
     const onPopState = () => setShowLandingState(!isWorkspacePath());
