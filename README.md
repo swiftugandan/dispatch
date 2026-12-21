@@ -56,6 +56,15 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 docker compose --profile 
 
 Open **http://localhost:3000** for the landing page (the board lives at **http://localhost:3000/workspace**), **http://localhost:8233** for the Temporal Workflow UI, **http://localhost:9001** for the MinIO Console, and **http://localhost:3005** for Grafana LGTM when `--profile observability` is active.
 
+## Agent code sandbox
+
+Agents run Python, JavaScript and TypeScript through `SANDBOX_RUNTIME`. Both modes need Node.js 24 or newer on the worker (the unkernel VM uses WebAssembly JSPI, which Node 22 lacks).
+
+- `unkernel` (default) boots an Alpine Linux VM per task. The VM needs a prebuilt guest image that carries Python 3, Node, npm and jq. The Docker image builds it for you and sets `SANDBOX_IMAGE_DIR=/opt/sandbox-image`. Outside Docker, run `npm run build:sandbox-image` once (needs network, about 10 seconds) and set `SANDBOX_IMAGE_DIR=.sandbox-image`. Each task boots from a throwaway overlay, so tasks cannot change the image or each other. Without an image the VM has no Python or Node and the worker logs a warning.
+- `node` runs programs on the worker host with a scrubbed environment and a command allowlist. It needs `python3` and `node` in `/usr/local/bin`, `/usr/bin` or `/bin`; the worker Docker image installs `python3` for this.
+
+`tests/integration/sandbox.test.ts` runs real programs through both modes.
+
 ## Multi-Target OCI Builds & Process Roles
 
 `Dockerfile` produces hardened non-root (`uid 10001`) images from a single build graph:

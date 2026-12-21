@@ -52,6 +52,8 @@ export interface ServerConfig {
   objectStorageSecretAccessKey: string;
   objectStorageForcePathStyle: boolean;
   sandboxRuntime: SandboxRuntimeMode;
+  /** Directory holding the prebuilt unkernel guest image (see buildUnkernelImage); empty when none. */
+  sandboxImageDir: string;
   workerMaxConcurrentActivities: number;
   trustProxy: boolean | number;
   shutdownDrainDelayMs: number;
@@ -153,6 +155,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     objectStorageSecretAccessKey: (env['OBJECT_STORAGE_SECRET_ACCESS_KEY'] ?? '').trim(),
     objectStorageForcePathStyle: parseBool(env['OBJECT_STORAGE_FORCE_PATH_STYLE'], true),
     sandboxRuntime,
+    sandboxImageDir: (env['SANDBOX_IMAGE_DIR'] ?? '').trim(),
     workerMaxConcurrentActivities: parseIntClamped(env['WORKER_MAX_CONCURRENT_ACTIVITIES'], 4, 1, 64),
     trustProxy: parseTrustProxy(env['TRUST_PROXY'], false),
     shutdownDrainDelayMs: parseIntClamped(env['SHUTDOWN_DRAIN_DELAY_MS'], 0, 0, 30_000),

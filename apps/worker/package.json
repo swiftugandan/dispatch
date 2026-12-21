@@ -13,7 +13,7 @@
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc --noEmit",
-    "start": "node --experimental-wasm-jspi dist/server.js"
+    "start": "node dist/server.js"
   },
   "dependencies": {
     "@dispatch/contracts": "0.1.0",

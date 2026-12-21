@@ -37,7 +37,9 @@ async function main() {
     throw new Error('Redis and S3 object storage are required for @dispatch/worker.');
   }
 
-  const sandbox = createSandboxExecutor(config.sandboxRuntime, objectStore);
+  const sandbox = createSandboxExecutor(config.sandboxRuntime, objectStore, {
+    imageDir: config.sandboxImageDir,
+  });
   const worker = await startTemporalWorker({ config, db, coord, vault, sandbox });
 
   let draining = false;

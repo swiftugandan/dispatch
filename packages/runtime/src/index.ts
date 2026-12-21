@@ -11,3 +11,4 @@ export * from './tools/researchTools.js';
 export * from './tools/workspaceTools.js';
 export * from './tools/workerTools.js';
 export * from './tools/chiefTools.js';
+export * from './unkernelImage.js';
