@@ -2,6 +2,12 @@
   "name": "dispatch",
   "private": true,
   "version": "0.0.0",
+  "license": "MIT",
+  "homepage": "https://github.com/swiftugandan/dispatch#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/swiftugandan/dispatch.git"
+  },
   "type": "module",
   "engines": {
     "node": ">=22.18.0"

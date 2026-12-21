@@ -3,8 +3,14 @@ import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { ArrowRight, ArrowUpRight, Menu, X } from 'lucide-react';
 import { COLUMN_LABELS, COLUMN_ORDER, type ColumnId } from '../shared/types';
 import { HeroBoardPreview } from './landing/HeroBoardPreview';
+import { LandingOpenSourceSection } from './landing/LandingOpenSourceSection';
 import { LandingTeamAndCapabilities } from './landing/LandingTeamAndCapabilities';
-import { EASE_STUDIO, LANE_OWNERSHIP, MODEL_STEPS } from './landing/landingData';
+import {
+  EASE_STUDIO,
+  getConfiguredRepoUrl,
+  LANE_OWNERSHIP,
+  MODEL_STEPS,
+} from './landing/landingData';
 
 interface LandingPageProps {
   isSignedIn?: boolean;
@@ -22,6 +28,7 @@ export function LandingPage({
   const prefersReducedMotion = Boolean(useReducedMotion());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [activeStage, setActiveStage] = useState<ColumnId>('in_progress');
+  const repoUrl = getConfiguredRepoUrl();
 
   const primaryActionLabel = isSignedIn
     ? 'Open your workspace'
@@ -60,6 +67,7 @@ export function LandingPage({
               { href: '#team', label: 'Team' },
               { href: '#capabilities', label: 'Capabilities' },
               { href: '#safeguards', label: 'Safeguards' },
+              { href: '#open-source', label: 'Open source' },
             ].map((item) => (
               <a
                 key={item.href}
@@ -108,6 +116,7 @@ export function LandingPage({
                 { href: '#team', label: 'Team' },
                 { href: '#capabilities', label: 'Capabilities' },
                 { href: '#safeguards', label: 'Safeguards' },
+                { href: '#open-source', label: 'Open source' },
               ].map((item) => (
                 <a
                   key={item.href}
@@ -135,7 +144,7 @@ export function LandingPage({
             >
               <div className="lg:col-span-7">
                 <p className="text-[13px] font-medium text-[#1D4ED8] mb-3.5 sm:mb-4">
-                  Agent operations board
+                  Agent operations board · Open source under MIT
                 </p>
                 <h1 className="font-display font-semibold tracking-[-0.04em] text-[#111318] text-[clamp(2.35rem,4.7vw,4.4rem)] leading-[1.03] text-balance">
                   Give one brief.
@@ -327,7 +336,10 @@ export function LandingPage({
         {/* SECTIONS 3 & 4 — TEAM ROSTER + CAPABILITIES & SAFEGUARDS */}
         <LandingTeamAndCapabilities prefersReducedMotion={prefersReducedMotion} />
 
-        {/* SECTION 5 — DARK ARCHITECTURAL CLOSING BAND */}
+        {/* SECTION 5 — OPEN SOURCE & REPOSITORY DETAILS */}
+        <LandingOpenSourceSection prefersReducedMotion={prefersReducedMotion} />
+
+        {/* SECTION 6 — DARK ARCHITECTURAL CLOSING BAND */}
         <section className="bg-[#111318] text-white">
           <div className="max-w-[1380px] mx-auto px-4 sm:px-6 md:px-10 lg:px-12 py-16 sm:py-22 md:py-24">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-y-8 lg:gap-x-12 items-end">
@@ -353,7 +365,16 @@ export function LandingPage({
                   <ArrowUpRight className="w-4 h-4 shrink-0" aria-hidden="true" />
                 </button>
                 <p className="mt-3 text-[12.5px] tracking-[0.01em] text-[#9CA3AF]">
-                  Google Sign-In · Private per-user Firestore workspace
+                  MIT Open Source ·{' '}
+                  <a
+                    href={repoUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[#D1D5DB] hover:text-white underline underline-offset-4 transition-colors duration-150"
+                  >
+                    swiftugandan/dispatch
+                  </a>{' '}
+                  · Private per-user Firestore workspace
                 </p>
               </div>
             </div>
@@ -378,6 +399,10 @@ export function LandingPage({
             <span aria-hidden="true" className="text-[#D1D5DB]">
               ·
             </span>
+            <span>MIT Open Source</span>
+            <span aria-hidden="true" className="text-[#D1D5DB]">
+              ·
+            </span>
             <span>© 2026 Dispatch</span>
           </div>
 
@@ -387,6 +412,7 @@ export function LandingPage({
               { href: '#team', label: 'Team' },
               { href: '#capabilities', label: 'Capabilities' },
               { href: '#safeguards', label: 'Safeguards' },
+              { href: '#open-source', label: 'Open source' },
             ].map((item) => (
               <a
                 key={item.href}
@@ -396,6 +422,15 @@ export function LandingPage({
                 {item.label}
               </a>
             ))}
+            <a
+              href={repoUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 hover:text-[#111318] transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#1D4ED8] rounded-xs"
+            >
+              <span>GitHub</span>
+              <ArrowUpRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            </a>
             <button
               type="button"
               disabled={!isSignedIn && signingIn}

@@ -539,3 +539,196 @@ export const TECH_SPECS = [
     detail: 'Streamable HTTP · OAuth 2.1 PKCE · SHA-256 schema pinning · Inline write approvals',
   },
 ];
+
+export const DEFAULT_REPO_URL = 'https://github.com/swiftugandan/dispatch';
+export const REPO_SLUG = 'swiftugandan/dispatch';
+
+export type RepoLayerId = 'server' | 'frontend' | 'security';
+
+export interface RepoFileEntry {
+  path: string;
+  repoPath: string;
+  isDir?: boolean;
+  role: string;
+}
+
+export const REPO_LAYERS: Record<
+  RepoLayerId,
+  {
+    label: string;
+    summary: string;
+    entries: RepoFileEntry[];
+  }
+> = {
+  server: {
+    label: 'Server & runtime',
+    summary:
+      'Express 4 API, libfx actor orchestrator, Streamable HTTP MCP client, and per-task compute sandbox.',
+    entries: [
+      {
+        path: 'server/app.ts',
+        repoPath: 'server/app.ts',
+        role: 'Injectable Express app factory, security headers, rate limits, and modular router wiring.',
+      },
+      {
+        path: 'server/runtime/agentOrchestrator.ts',
+        repoPath: 'server/runtime/agentOrchestrator.ts',
+        role: 'Chief of Staff and specialist SSE turn runners, checkpointing, and live steering.',
+      },
+      {
+        path: 'server/mcpClient.ts',
+        repoPath: 'server/mcpClient.ts',
+        role: 'Streamable HTTP MCP transport with session tracking, pagination, and OAuth 2.1 PKCE.',
+      },
+      {
+        path: 'server/workspaceSandbox.ts',
+        repoPath: 'server/workspaceSandbox.ts',
+        role: 'Per-card isolated directories running Python, Node.js, Bun, and GCC with scrubbed env.',
+      },
+      {
+        path: 'server/routes/',
+        repoPath: 'server/routes',
+        isDir: true,
+        role: 'Domain routers for agent SSE, MCP connectors, task files, and admin diagnostics.',
+      },
+    ],
+  },
+  frontend: {
+    label: 'Frontend workspace',
+    summary:
+      'React 19 SPA with isolated streaming contexts, drag-and-drop Kanban board, and tabbed card inspector.',
+    entries: [
+      {
+        path: 'src/App.tsx',
+        repoPath: 'src/App.tsx',
+        role: 'Google Sign-In gate, workspace provider composition, and keyboard-driven board shell.',
+      },
+      {
+        path: 'src/contexts/ExecutionContext.tsx',
+        repoPath: 'src/contexts/ExecutionContext.tsx',
+        role: 'Split streaming contexts isolating live SSE token deltas from board controls and modals.',
+      },
+      {
+        path: 'src/lib/store/',
+        repoPath: 'src/lib/store',
+        isDir: true,
+        role: 'Modular Firestore persistence for tasks, logs, checkpoints, settings, and connectors.',
+      },
+      {
+        path: 'src/components/',
+        repoPath: 'src/components',
+        isDir: true,
+        role: 'Kanban board, Chief dock, tabbed card inspector, sandbox file browser, and MCP governance UI.',
+      },
+      {
+        path: 'src/shared/',
+        repoPath: 'src/shared',
+        isDir: true,
+        role: 'Shared domain types, runtime DTOs, and Zod v4 validation schemas used by client and server.',
+      },
+    ],
+  },
+  security: {
+    label: 'Security & tests',
+    summary:
+      'Owner-scoped Firestore rules, SSRF guards, SHA-256 MCP schema pinning, and automated test suites.',
+    entries: [
+      {
+        path: 'firestore.rules',
+        repoPath: 'firestore.rules',
+        role: 'Strict per-user ownership checks, field whitelists, and size bounds verified by ESLint.',
+      },
+      {
+        path: 'server/mcpGuard.ts',
+        repoPath: 'server/mcpGuard.ts',
+        role: 'SHA-256 tool schema pinning, inline write approvals, and untrusted output framing.',
+      },
+      {
+        path: 'server/urlSafety.ts',
+        repoPath: 'server/urlSafety.ts',
+        role: 'DNS/IP SSRF blocking and safe manual redirect validation for web and MCP fetches.',
+      },
+      {
+        path: 'tests/routes.test.ts',
+        repoPath: 'tests/routes.test.ts',
+        role: 'Express integration tests covering auth, Zod validation, sandbox confinement, and limits.',
+      },
+      {
+        path: 'tests/mcp.test.ts',
+        repoPath: 'tests/mcp.test.ts',
+        role: 'Unit tests for OAuth PKCE, schema drift quarantine, approval gates, and vault isolation.',
+      },
+    ],
+  },
+};
+
+export const REPO_METADATA = [
+  { label: 'License', value: 'MIT License (permissive)' },
+  { label: 'Runtime', value: 'Node.js 22.18+ · Native TypeScript' },
+  { label: 'Frontend', value: 'React 19 · Vite 8 · Tailwind CSS v4' },
+  { label: 'Backend', value: 'Express 4 · libfx · Zod v4' },
+  { label: 'Persistence', value: 'Firebase Auth · Cloud Firestore' },
+  { label: 'Test suite', value: '53 automated unit & route tests' },
+] as const;
+
+export type QuickstartMode = 'dev' | 'verify';
+
+export const QUICKSTART_SNIPPETS: Record<
+  QuickstartMode,
+  {
+    label: string;
+    note: string;
+    commands: string[];
+  }
+> = {
+  dev: {
+    label: 'Clone & run',
+    note: 'Requires Node.js 22.18+, a Gemini API key, and Firebase project config.',
+    commands: [
+      'git clone https://github.com/swiftugandan/dispatch.git',
+      'cd dispatch && npm install',
+      'cp .env.example .env && npm run dev',
+    ],
+  },
+  verify: {
+    label: 'Verify & build',
+    note: 'Runs TypeScript checks, ESLint for code and Firestore rules, tests, and production build.',
+    commands: [
+      'npm test',
+      'npm run lint && npm run lint:code && npm run lint:rules',
+      'npm run build && npm start',
+    ],
+  },
+};
+
+export const MIT_LICENSE_TEXT = `MIT License
+
+Copyright (c) 2026 Dispatch Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.`;
+
+export function getConfiguredRepoUrl(): string {
+  const raw = import.meta.env.VITE_REPO_URL;
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = new URL(raw.trim());
+      if (parsed.protocol === 'https:') {
+        return parsed.toString().replace(/\/+$/, '');
+      }
+    } catch {
+      // Fall back to default public repository URL
+    }
+  }
+  return DEFAULT_REPO_URL;
+}
+
+export function getRepoPathUrl(repoUrl: string, repoPath: string, isDir = false): string {
+  const cleanBase = repoUrl.replace(/\/+$/, '');
+  const cleanPath = repoPath.replace(/^\/+/, '');
+  return `${cleanBase}/${isDir ? 'tree' : 'blob'}/main/${cleanPath}`;
+}
+

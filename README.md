@@ -91,6 +91,8 @@ Powered by [`libfx`](https://fx.sh/docs/lib) (`libfx/node`), Gemini (`gemini-hel
 ### Installation
 
 ```bash
+git clone https://github.com/swiftugandan/dispatch.git
+cd dispatch
 npm install
 ```
 
