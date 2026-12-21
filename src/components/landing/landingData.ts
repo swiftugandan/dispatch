@@ -515,28 +515,28 @@ export const CAPABILITIES = [
   {
     index: '05',
     id: 'safeguards',
-    title: 'Authentication, private persistence, and execution safeguards',
-    body: 'Protected by Google Sign-In via Firebase Auth, server-verified JWTs, and private per-user Firestore rules. Connector endpoints enforce SSRF blocking, OAuth tokens are encrypted at rest, and write actions require explicit confirmation.',
-    spec: 'Firebase Auth · Private Firestore rules · SSRF protection · Encrypted tokens',
+    title: 'Local authentication, PostgreSQL persistence, and execution safeguards',
+    body: 'Runs 100% locally with zero cloud lock-in—PostgreSQL stores every board record and AES-256-GCM encrypted MCP credential, Temporal guarantees durable retries and approvals, and SSRF guards protect outbound requests.',
+    spec: 'Local scrypt Auth · PostgreSQL · Temporal · SSRF protection · AES-256-GCM vault',
   },
 ];
 
 export const TECH_SPECS = [
   {
     label: 'Orchestration',
-    detail: 'libfx stateful actors · Parallel specialists · Automatic Chief of Staff handoffs',
+    detail: 'Temporal durable workflows · libfx stateful actors · Parallel specialists',
   },
   {
     label: 'Auth & persistence',
-    detail: 'Google Sign-In · Server-verified JWTs · Private per-user Firestore workspaces',
+    detail: 'Local owner or scrypt sessions · PostgreSQL 17 · Redis Pub/Sub & Streams',
   },
   {
     label: 'Compute runtime',
-    detail: 'Per-card sandbox · Python, Node.js, Bun, GCC · Downloadable task artifacts',
+    detail: 'Ephemeral unkernel Linux Wasm or Node.js sandbox · Synced to S3 / MinIO',
   },
   {
     label: 'MCP connectors',
-    detail: 'Streamable HTTP · OAuth 2.1 PKCE · SHA-256 schema pinning · Inline write approvals',
+    detail: 'Streamable HTTP · OAuth 2.1 PKCE · SHA-256 schema pinning · Durable approvals',
   },
 ];
 
@@ -601,24 +601,23 @@ export const REPO_LAYERS: Record<
       {
         path: 'src/App.tsx',
         repoPath: 'src/App.tsx',
-        role: 'Google Sign-In gate, workspace provider composition, and keyboard-driven board shell.',
+        role: 'Local auth gate, workspace provider composition, and keyboard-driven board shell.',
       },
       {
         path: 'src/contexts/ExecutionContext.tsx',
         repoPath: 'src/contexts/ExecutionContext.tsx',
-        role: 'Split streaming contexts isolating live SSE token deltas from board controls and modals.',
+        role: 'Split streaming contexts isolating live SSE token deltas and Last-Event-ID reconnects.',
       },
       {
-        path: 'src/lib/store/',
-        repoPath: 'src/lib/store',
-        isDir: true,
-        role: 'Modular Firestore persistence for tasks, logs, checkpoints, settings, and connectors.',
+        path: 'src/lib/store.ts',
+        repoPath: 'src/lib/store.ts',
+        role: 'Cookie-authenticated REST client for PostgreSQL tasks, logs, settings, and connectors.',
       },
       {
         path: 'src/components/',
         repoPath: 'src/components',
         isDir: true,
-        role: 'Kanban board, Chief dock, tabbed card inspector, sandbox file browser, and MCP governance UI.',
+        role: 'Kanban board, Chief dock, tabbed card inspector, S3/MinIO file browser, and MCP governance UI.',
       },
       {
         path: 'src/shared/',
@@ -631,17 +630,17 @@ export const REPO_LAYERS: Record<
   security: {
     label: 'Security & tests',
     summary:
-      'Owner-scoped Firestore rules, SSRF guards, SHA-256 MCP schema pinning, and automated test suites.',
+      'Owner-scoped PostgreSQL queries, SSRF guards, SHA-256 MCP schema pinning, and automated test suites.',
     entries: [
       {
-        path: 'firestore.rules',
-        repoPath: 'firestore.rules',
-        role: 'Strict per-user ownership checks, field whitelists, and size bounds verified by ESLint.',
+        path: 'server/localAuth.ts',
+        repoPath: 'server/localAuth.ts',
+        role: 'Salted scrypt hashing, HMAC-signed HttpOnly session cookies, and Origin CSRF checks.',
       },
       {
         path: 'server/mcpGuard.ts',
         repoPath: 'server/mcpGuard.ts',
-        role: 'SHA-256 tool schema pinning, inline write approvals, and untrusted output framing.',
+        role: 'SHA-256 tool schema pinning, durable Temporal approvals, and untrusted output framing.',
       },
       {
         path: 'server/urlSafety.ts',
@@ -651,24 +650,24 @@ export const REPO_LAYERS: Record<
       {
         path: 'tests/routes.test.ts',
         repoPath: 'tests/routes.test.ts',
-        role: 'Express integration tests covering auth, Zod validation, sandbox confinement, and limits.',
+        role: 'Express integration tests covering local auth, Zod validation, S3 quotas, and Temporal routes.',
       },
       {
         path: 'tests/mcp.test.ts',
         repoPath: 'tests/mcp.test.ts',
-        role: 'Unit tests for OAuth PKCE, schema drift quarantine, approval gates, and vault isolation.',
+        role: 'Unit tests for OAuth PKCE, schema drift quarantine, approval gates, and Postgres vault isolation.',
       },
     ],
   },
 };
 
 export const REPO_METADATA = [
-  { label: 'License', value: 'MIT License (permissive)' },
-  { label: 'Runtime', value: 'Node.js 22.18+ · Native TypeScript' },
+  { label: 'License', value: 'MIT (Dispatch) · GPL-2.0 notice (unkernel)' },
+  { label: 'Runtime', value: 'Node.js 22.18+ · 12-Factor OCI' },
   { label: 'Frontend', value: 'React 19 · Vite 8 · Tailwind CSS v4' },
-  { label: 'Backend', value: 'Express 4 · libfx · Zod v4' },
-  { label: 'Persistence', value: 'Firebase Auth · Cloud Firestore' },
-  { label: 'Test suite', value: '53 automated unit & route tests' },
+  { label: 'Backend', value: 'Express 4 · Temporal · libfx · Zod v4' },
+  { label: 'Persistence', value: 'PostgreSQL 17 · Redis 7 · MinIO / S3' },
+  { label: 'Sandbox', value: 'unkernel Linux Wasm VM / Node.js' },
 ] as const;
 
 export type QuickstartMode = 'dev' | 'verify';
@@ -682,20 +681,20 @@ export const QUICKSTART_SNIPPETS: Record<
   }
 > = {
   dev: {
-    label: 'Clone & run',
-    note: 'Requires Node.js 22.18+, a Gemini API key, and Firebase project config.',
+    label: '100% Local Stack',
+    note: 'Boots PostgreSQL, Redis, MinIO, Temporal, Ollama, Dispatch API, and Worker with zero cloud accounts.',
     commands: [
       'git clone https://github.com/swiftugandan/dispatch.git',
-      'cd dispatch && npm install',
-      'cp .env.example .env && npm run dev',
+      'cd dispatch && cp .env.example .env',
+      'docker compose --profile ollama up --build',
     ],
   },
   verify: {
     label: 'Verify & build',
-    note: 'Runs TypeScript checks, ESLint for code and Firestore rules, tests, and production build.',
+    note: 'Runs TypeScript checks, ESLint, automated unit & route tests, and production bundle build.',
     commands: [
       'npm test',
-      'npm run lint && npm run lint:code && npm run lint:rules',
+      'npm run lint && npm run lint:code',
       'npm run build && npm start',
     ],
   },
@@ -712,7 +711,8 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.`;
 
 export function getConfiguredRepoUrl(): string {
-  const raw = import.meta.env.VITE_REPO_URL;
+  const raw =
+    typeof window !== 'undefined' ? window.__DISPATCH_RUNTIME_CONFIG__?.repoUrl : undefined;
   if (typeof raw === 'string' && raw.trim()) {
     try {
       const parsed = new URL(raw.trim());

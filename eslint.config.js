@@ -1,17 +1,11 @@
 import babelParser from '@babel/eslint-parser';
 import js from '@eslint/js';
-import firebaseRulesPlugin from '@firebase/eslint-plugin-security-rules';
 import reactHooks from 'eslint-plugin-react-hooks';
 import globals from 'globals';
 
 export default [
   {
     ignores: ['dist/**/*', 'node_modules/**/*', '.aistudio/**/*'],
-  },
-  // Preserve Firebase Security Rules linting for `npm run lint:rules`
-  {
-    ...firebaseRulesPlugin.configs['flat/recommended'],
-    files: ['firestore.rules'],
   },
   // TypeScript & React Hooks linting (compatible with TypeScript 7.0 + ESLint 10)
   {

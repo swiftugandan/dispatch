@@ -3,7 +3,6 @@ import type { Response } from 'express';
 import type { FxFetch } from 'libfx/node';
 import {
   ACTOR_ROSTER,
-  ALLOWED_MODELS,
   COLUMN_ORDER,
   MCP_VALIDATION_LIMITS,
   VALIDATION_LIMITS,
@@ -27,12 +26,14 @@ import {
 import { countWords } from '../../src/shared/format.ts';
 import { assertSafePublicUrlSync } from '../urlSafety.ts';
 
-export const DEFAULT_MODEL_ID: ModelId = 'gemini-helium';
+export const DEFAULT_MODEL_ID: ModelId = 'qwen2.5-coder:14b';
 export const MAX_CONCURRENT_WORKERS_PER_USER = 4;
 export const MAX_TASKS_PER_REQUEST = 200;
 export const MAX_CHECKPOINT_BYTES = 4 * 1024 * 1024;
 export const MAX_CHIEF_TURN_MS = 180_000;
 export const MAX_WORKER_TURN_MS = 240_000;
+
+const SAFE_MODEL_ID_RE = /^[a-zA-Z0-9._:/-]{1,96}$/;
 
 export function clampString(val: unknown, max: number): string {
   const str = typeof val === 'string' ? val : String(val ?? '');
@@ -56,8 +57,11 @@ export function isValidMcpAuthType(val: unknown): val is McpAuthType {
 }
 
 export function resolveModelId(raw: unknown, fallback: ModelId = DEFAULT_MODEL_ID): ModelId {
-  if (typeof raw === 'string' && ALLOWED_MODELS.includes(raw as ModelId)) {
-    return raw as ModelId;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed && trimmed !== 'default' && SAFE_MODEL_ID_RE.test(trimmed)) {
+      return trimmed;
+    }
   }
   return fallback;
 }
@@ -70,12 +74,13 @@ export function normalizeAgentOverrides(raw: unknown): Partial<Record<ActorId, A
     const entry = record[id];
     if (!entry || typeof entry !== 'object') continue;
     const obj = entry as Record<string, unknown>;
-    const modelRaw = obj.model;
+    const modelRaw = typeof obj.model === 'string' ? obj.model.trim() : '';
     const model =
-      modelRaw === 'default' ||
-      (typeof modelRaw === 'string' && ALLOWED_MODELS.includes(modelRaw as ModelId))
-        ? (modelRaw as 'default' | ModelId)
-        : 'default';
+      modelRaw === 'default' || !modelRaw
+        ? 'default'
+        : SAFE_MODEL_ID_RE.test(modelRaw)
+          ? modelRaw
+          : 'default';
     result[id] = {
       actorId: id,
       role: clampString(obj.role, 60).trim() || ACTOR_ROSTER[id].role,
@@ -117,7 +122,10 @@ export function normalizeBoardTasks(raw: unknown): BoardTaskDTO[] {
   return tasks;
 }
 
-export function normalizeMcpConnectors(raw: unknown): McpConnectorDTO[] {
+export function normalizeMcpConnectors(
+  raw: unknown,
+  options: { allowLocalUrls?: boolean } = {},
+): McpConnectorDTO[] {
   if (!Array.isArray(raw)) return [];
   const out: McpConnectorDTO[] = [];
   for (const item of raw.slice(0, MCP_VALIDATION_LIMITS.maxConnectorsPerUser)) {
@@ -125,9 +133,12 @@ export function normalizeMcpConnectors(raw: unknown): McpConnectorDTO[] {
     const obj = item as Record<string, unknown>;
     const id = clampString(obj.id, 128).trim();
     const url = clampString(obj.url, MCP_VALIDATION_LIMITS.urlMax).trim();
-    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id) || !url.startsWith('https://')) continue;
+    const validScheme = options.allowLocalUrls
+      ? url.startsWith('https://') || url.startsWith('http://')
+      : url.startsWith('https://');
+    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id) || !validScheme) continue;
     try {
-      assertSafePublicUrlSync(url);
+      assertSafePublicUrlSync(url, { allowLocalUrls: options.allowLocalUrls });
     } catch {
       continue;
     }
@@ -268,8 +279,16 @@ export function startSseHeartbeat(res: Response): ReturnType<typeof setInterval>
   }, 15_000);
 }
 
-export function sendSse(res: Response, payload: Record<string, unknown>): void {
+export function sendSse(
+  res: Response,
+  payload: Record<string, unknown>,
+  eventId?: string,
+): void {
   if (res.writableEnded || res.destroyed) return;
+  if (eventId) {
+    res.write(`id: ${eventId}\ndata: ${JSON.stringify(payload)}\n\n`);
+    return;
+  }
   res.write(`data: ${JSON.stringify(payload)}\n\n`);
 }
 
@@ -313,8 +332,18 @@ export function logUsageMetrics(
   const cacheWrite = Number(usage.cacheWriteTokens ?? 0);
   const totalPrompt = input + cacheRead;
   const hitPct = totalPrompt > 0 ? Math.round((cacheRead / totalPrompt) * 100) : 0;
-  console.log(
-    `[usage:${label}] in=${input} out=${output} cacheRead=${cacheRead} cacheWrite=${cacheWrite} hit=${hitPct}%`,
+  process.stdout.write(
+    `${JSON.stringify({
+      timestamp: new Date().toISOString(),
+      severity: 'INFO',
+      event: 'llm_usage',
+      label,
+      inputTokens: input,
+      outputTokens: output,
+      cacheReadTokens: cacheRead,
+      cacheWriteTokens: cacheWrite,
+      cacheHitPct: hitPct,
+    })}\n`,
   );
 }
 

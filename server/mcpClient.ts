@@ -18,6 +18,7 @@ export interface SafeHttpRequestOptions {
   maxBytes?: number;
   forbidRedirects?: boolean;
   requireHttps?: boolean;
+  allowLocalUrls?: boolean;
   signal?: AbortSignal;
   onSseEvent?: (event: { event?: string; data: string; id?: string }) => void;
 }
@@ -285,7 +286,8 @@ export async function safeRequestPublicHttp(
   const timeoutMs = options.timeoutMs ?? 15_000;
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_FETCH_BYTES;
   const forbidRedirects = options.forbidRedirects ?? true;
-  const requireHttps = options.requireHttps ?? true;
+  const requireHttps = options.requireHttps ?? !options.allowLocalUrls;
+  const allowLocalUrls = options.allowLocalUrls ?? false;
   const headers = options.headers ?? {};
   const maxRedirects = forbidRedirects ? 0 : 3;
 
@@ -294,7 +296,7 @@ export async function safeRequestPublicHttp(
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const remainingMs = Math.max(500, deadline - Date.now());
-    const target = await resolveSafePublicTarget(currentUrl);
+    const target = await resolveSafePublicTarget(currentUrl, { allowLocalUrls });
     if (requireHttps && target.url.protocol !== 'https:') {
       throw new Error('Only https:// endpoints are permitted for remote MCP connections.');
     }
@@ -400,6 +402,7 @@ export interface StreamableHttpClientConfig {
   httpRequest?: typeof safeRequestPublicHttp;
   connectTimeoutMs?: number;
   callTimeoutMs?: number;
+  allowLocalUrls?: boolean;
 }
 
 interface JsonRpcResponseEnvelope {
@@ -419,6 +422,7 @@ export class StreamableHttpMcpClient {
   private readonly httpRequest: typeof safeRequestPublicHttp;
   private readonly connectTimeoutMs: number;
   private readonly callTimeoutMs: number;
+  private readonly allowLocalUrls: boolean;
 
   private sessionId: string | null = null;
   private protocolVersion: string = MCP_PROTOCOL_VERSION;
@@ -435,6 +439,7 @@ export class StreamableHttpMcpClient {
     this.httpRequest = config.httpRequest ?? safeRequestPublicHttp;
     this.connectTimeoutMs = config.connectTimeoutMs ?? 8_000;
     this.callTimeoutMs = config.callTimeoutMs ?? 30_000;
+    this.allowLocalUrls = config.allowLocalUrls ?? false;
   }
 
   getServerVersion(): { name?: string; version?: string } {
@@ -556,7 +561,8 @@ export class StreamableHttpMcpClient {
         timeoutMs: opts.timeoutMs ?? this.callTimeoutMs,
         maxBytes: 2 * 1024 * 1024,
         forbidRedirects: true,
-        requireHttps: true,
+        requireHttps: !this.allowLocalUrls,
+        allowLocalUrls: this.allowLocalUrls,
         signal: opts.signal,
         onSseEvent: (ev) => {
           if (ev.data) handleMessage(ev.data);
@@ -639,7 +645,8 @@ export class StreamableHttpMcpClient {
         }),
         timeoutMs: 2500,
         forbidRedirects: true,
-        requireHttps: true,
+        requireHttps: !this.allowLocalUrls,
+        allowLocalUrls: this.allowLocalUrls,
       });
     } catch {
       // Best-effort cancellation notification
@@ -777,7 +784,8 @@ export class StreamableHttpMcpClient {
         headers,
         timeoutMs: 3000,
         forbidRedirects: true,
-        requireHttps: true,
+        requireHttps: !this.allowLocalUrls,
+        allowLocalUrls: this.allowLocalUrls,
       });
     } catch {
       // Ignore DELETE errors (405 Method Not Allowed is valid per MCP spec)

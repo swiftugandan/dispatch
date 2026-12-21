@@ -14,16 +14,12 @@ export function isTrustedOAuthOrigin(origin: string): boolean {
 }
 
 export async function fetchMcpStatus(
-  idToken: string,
   connectors: Array<{ id: string; authType: McpAuthType }>,
 ): Promise<McpStatusResponse> {
   const res = await fetch('/api/mcp/status', {
     method: 'POST',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ connectors }),
   });
   const data = await parseJsonSafe<
@@ -35,24 +31,18 @@ export async function fetchMcpStatus(
   return data;
 }
 
-export async function saveMcpConnectorCredentials(
-  idToken: string,
-  payload: {
-    connectorId: string;
-    authType: McpAuthType;
-    clear?: boolean;
-    bearerToken?: string;
-    headers?: Record<string, string>;
-    oauthClientSecret?: string;
-  },
-): Promise<{ ok: boolean; status: McpConnectorRuntimeStatus }> {
+export async function saveMcpConnectorCredentials(payload: {
+  connectorId: string;
+  authType: McpAuthType;
+  clear?: boolean;
+  bearerToken?: string;
+  headers?: Record<string, string>;
+  oauthClientSecret?: string;
+}): Promise<{ ok: boolean; status: McpConnectorRuntimeStatus }> {
   const res = await fetch('/api/mcp/credentials', {
     method: 'POST',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
   const data = await parseJsonSafe<{
@@ -68,18 +58,15 @@ export async function saveMcpConnectorCredentials(
   return { ok: true, status: data.status };
 }
 
-export async function startMcpOAuth(
-  idToken: string,
-  payload: {
-    connectorId: string;
-    url: string;
-    oauthClientId?: string;
-    oauthClientSecret?: string;
-    oauthScope?: string;
-    extraScopes?: string;
-    oauthRegistrationMode?: McpOAuthRegistrationMode;
-  },
-): Promise<{
+export async function startMcpOAuth(payload: {
+  connectorId: string;
+  url: string;
+  oauthClientId?: string;
+  oauthClientSecret?: string;
+  oauthScope?: string;
+  extraScopes?: string;
+  oauthRegistrationMode?: McpOAuthRegistrationMode;
+}): Promise<{
   authorizeUrl: string;
   clientId: string;
   registrationMode: McpOAuthRegistrationMode;
@@ -87,11 +74,8 @@ export async function startMcpOAuth(
 }> {
   const res = await fetch('/api/mcp/oauth/start', {
     method: 'POST',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
   const data = await parseJsonSafe<{
@@ -115,14 +99,11 @@ export async function startMcpOAuth(
   };
 }
 
-export async function disconnectMcpOAuth(idToken: string, connectorId: string): Promise<void> {
+export async function disconnectMcpOAuth(connectorId: string): Promise<void> {
   const res = await fetch('/api/mcp/oauth/disconnect', {
     method: 'POST',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ connectorId }),
   });
   if (!res.ok) {
@@ -132,16 +113,12 @@ export async function disconnectMcpOAuth(idToken: string, connectorId: string): 
 }
 
 export async function discoverMcpConnectorTools(
-  idToken: string,
   connector: McpConnectorDTO,
 ): Promise<McpDiscoverResponse> {
   const res = await fetch('/api/mcp/discover', {
     method: 'POST',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ connector }),
   });
   const data = await parseJsonSafe<
@@ -172,21 +149,15 @@ export async function discoverMcpConnectorTools(
   return data;
 }
 
-export async function resolveMcpApproval(
-  idToken: string,
-  payload: {
-    approvalId: string;
-    action: McpApprovalAction;
-    reason?: string;
-  },
-): Promise<void> {
+export async function resolveMcpApproval(payload: {
+  approvalId: string;
+  action: McpApprovalAction;
+  reason?: string;
+}): Promise<void> {
   const res = await fetch('/api/mcp/approval', {
     method: 'POST',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
   if (!res.ok) {

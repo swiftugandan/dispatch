@@ -45,11 +45,10 @@ const McpGovernanceContext = createContext<McpGovernanceContextValue | null>(nul
 
 export function McpGovernanceProvider({ children }: { children: ReactNode }) {
   const { pushToast } = useToast();
-  const { user, getIdToken, mcpConnectorsRef } = useWorkspaceData();
+  const { user, mcpConnectorsRef, refreshBoard } = useWorkspaceData();
   const [pendingMcpApprovals, setPendingMcpApprovals] = useState<McpApprovalRequestEvent[]>([]);
   const [pendingMcpStepUps, setPendingMcpStepUps] = useState<McpStepUpEvent[]>([]);
 
-  // Reset pending governance queues on sign-out
   useEffect(() => {
     if (!user) {
       setPendingMcpApprovals([]);
@@ -83,11 +82,10 @@ export function McpGovernanceProvider({ children }: { children: ReactNode }) {
 
   const respondApproval = useCallback(
     async (approvalId: string, action: McpApprovalAction, reason?: string) => {
-      const token = await getIdToken();
-      await resolveMcpApproval(token, { approvalId, action, reason });
+      await resolveMcpApproval({ approvalId, action, reason });
       setPendingMcpApprovals((prev) => prev.filter((item) => item.approvalId !== approvalId));
     },
-    [getIdToken],
+    [],
   );
 
   const authorizeStepUp = useCallback(
@@ -96,8 +94,7 @@ export function McpGovernanceProvider({ children }: { children: ReactNode }) {
       if (!connector) {
         throw new Error('Connector was removed. Re-add it in Admin Settings → Connectors.');
       }
-      const token = await getIdToken();
-      const started = await startMcpOAuth(token, {
+      const started = await startMcpOAuth({
         connectorId: connector.id,
         url: connector.url,
         oauthClientId: connector.oauthClientId || undefined,
@@ -109,8 +106,7 @@ export function McpGovernanceProvider({ children }: { children: ReactNode }) {
         authorizeUrl: started.authorizeUrl,
         connectorId: connector.id,
         checkConnectedAfterClose: async () => {
-          const freshToken = await getIdToken();
-          const st = await fetchMcpStatus(freshToken, [
+          const st = await fetchMcpStatus([
             { id: connector.id, authType: connector.authType },
           ]);
           return st.connectors[connector.id]?.state === 'connected';
@@ -129,11 +125,12 @@ export function McpGovernanceProvider({ children }: { children: ReactNode }) {
           oauthRegistrationMode: started.registrationMode || connector.oauthRegistrationMode,
           oauthScope: started.scope || connector.oauthScope,
         }).catch(() => {});
+        await refreshBoard();
       }
       setPendingMcpStepUps((prev) => prev.filter((s) => s.connectorId !== connectorId));
       pushToast('success', `Authorized additional permissions for ${connector.name}.`);
     },
-    [getIdToken, mcpConnectorsRef, pushToast, user],
+    [mcpConnectorsRef, pushToast, refreshBoard, user],
   );
 
   const dismissStepUp = useCallback((connectorId: string) => {

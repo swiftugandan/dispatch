@@ -1,12 +1,10 @@
 import { z } from 'zod';
 import {
-  ALLOWED_MODELS,
   COLUMN_ORDER,
   VALIDATION_LIMITS,
   WORKER_IDS,
   type ActorId,
   type ColumnId,
-  type ModelId,
   type PriorityLevel,
   type WorkerActorId,
 } from './domain.ts';
@@ -42,7 +40,12 @@ export const actorIdSchema = z.enum(ALL_ACTOR_IDS);
 export const workerActorIdSchema = z.enum(WORKER_IDS as [WorkerActorId, ...WorkerActorId[]]);
 export const columnIdSchema = z.enum(COLUMN_ORDER as [ColumnId, ...ColumnId[]]);
 export const priorityLevelSchema = z.enum(['low', 'medium', 'high'] as [PriorityLevel, ...PriorityLevel[]]);
-export const modelIdSchema = z.enum(ALLOWED_MODELS as [ModelId, ...ModelId[]]);
+export const modelIdSchema = z
+  .string()
+  .trim()
+  .min(1, 'Model ID is required.')
+  .max(96, 'Model ID is too long.')
+  .regex(/^[a-zA-Z0-9._:/-]+$/, 'Invalid model identifier.');
 export const mcpAuthTypeSchema = z.enum(VALID_MCP_AUTH_TYPES);
 export const mcpWritePolicySchema = z.enum(VALID_MCP_WRITE_POLICIES);
 export const mcpRegistrationModeSchema = z.enum(VALID_MCP_REG_MODES);
@@ -60,6 +63,85 @@ export const taskIdParamSchema = z
   .trim()
   .min(1, 'Invalid task identifier.')
   .max(128, 'Invalid task identifier.');
+
+// --- Local Auth Schemas ---
+
+export const authRegisterRequestSchema = z.object({
+  email: z.string().trim().email('Valid email address is required.').max(160),
+  displayName: z
+    .string()
+    .trim()
+    .min(1, 'Display name is required.')
+    .max(VALIDATION_LIMITS.displayNameMax),
+  password: z
+    .string()
+    .min(8, 'Password must be at least 8 characters.')
+    .max(128, 'Password is too long.'),
+});
+
+export const authLoginRequestSchema = z.object({
+  email: z.string().trim().email('Valid email address is required.').max(160),
+  password: z.string().min(1, 'Password is required.').max(128),
+});
+
+// --- Board REST API Schemas ---
+
+export const createTaskRequestSchema = z.object({
+  code: z.string().trim().min(1).max(16).optional(),
+  title: z.string().trim().min(1, 'Title is required.').max(VALIDATION_LIMITS.titleMax),
+  description: z.string().max(VALIDATION_LIMITS.descriptionMax).optional().default(''),
+  column: columnIdSchema.optional().default('backlog'),
+  priority: priorityLevelSchema.optional().default('medium'),
+  assigneeId: z.union([z.literal('none'), workerActorIdSchema]).optional().default('none'),
+  liveStatus: z.string().max(VALIDATION_LIMITS.liveStatusMax).optional().default('Queued in backlog'),
+  deliverable: z.string().max(VALIDATION_LIMITS.deliverableMax).optional().default(''),
+  chiefNotes: z.string().max(VALIDATION_LIMITS.chiefNotesMax).optional().default(''),
+  revisionCount: z.number().int().min(0).max(100).optional().default(0),
+  order: z.number().min(-1_000_000).max(1_000_000).optional().default(0),
+});
+
+export const updateTaskRequestSchema = createTaskRequestSchema.partial();
+
+export const appendTaskLogRequestSchema = z.object({
+  actorId: actorIdSchema,
+  kind: z.enum(['assignment', 'tool', 'status', 'review', 'output', 'error']),
+  title: z.string().trim().min(1).max(VALIDATION_LIMITS.logTitleMax),
+  detail: z.string().max(VALIDATION_LIMITS.logDetailMax).optional().default(''),
+});
+
+export const appendChiefMessageRequestSchema = z.object({
+  sender: z.enum(['human', 'elena']),
+  content: z.string().min(1).max(VALIDATION_LIMITS.messageContentMax),
+  actions: z
+    .array(
+      z.object({
+        label: z.string().max(120),
+        kind: z.string().max(40),
+        taskCode: z.string().max(24).optional(),
+      }),
+    )
+    .max(VALIDATION_LIMITS.messageActionsMax)
+    .optional()
+    .default([]),
+});
+
+export const workspaceSettingsSchema = z.object({
+  autoReportEnabled: z.boolean(),
+  autoDispatchEnabled: z.boolean(),
+  maxAutoRevisions: z.number().int().min(0).max(3),
+  defaultPriority: priorityLevelSchema,
+  disabledActors: z.array(workerActorIdSchema).max(4),
+  chiefCustomGuidance: z.string().max(VALIDATION_LIMITS.chiefCustomGuidanceMax),
+  chiefModel: modelIdSchema,
+  workerModel: modelIdSchema,
+});
+
+export const agentOverrideSchema = z.object({
+  role: z.string().trim().min(1).max(VALIDATION_LIMITS.agentRoleMax),
+  specialty: z.string().max(VALIDATION_LIMITS.agentSpecialtyMax),
+  instructions: z.string().max(VALIDATION_LIMITS.agentInstructionsMax),
+  model: z.union([z.literal('default'), modelIdSchema]),
+});
 
 // --- MCP API Request Schemas ---
 
@@ -147,9 +229,9 @@ export const mcpOAuthStartRequestSchema = z.object({
   url: z
     .string()
     .trim()
-    .min(1, 'Valid https:// MCP endpoint URL is required.')
+    .min(1, 'Valid MCP endpoint URL is required.')
     .max(MCP_VALIDATION_LIMITS.urlMax)
-    .refine((val) => val.startsWith('https://'), {
+    .refine((val) => val.startsWith('https://') || val.startsWith('http://'), {
       message: 'Valid connectorId and https:// MCP endpoint URL are required.',
     }),
   oauthClientId: z.string().max(MCP_VALIDATION_LIMITS.clientIdMax).optional().default(''),
@@ -169,9 +251,9 @@ export const mcpDiscoverConnectorInputSchema = z
     url: z
       .string()
       .trim()
-      .min(1, 'Valid https:// MCP connector payload is required.')
+      .min(1, 'Valid MCP connector payload is required.')
       .max(MCP_VALIDATION_LIMITS.urlMax)
-      .refine((val) => val.startsWith('https://'), {
+      .refine((val) => val.startsWith('https://') || val.startsWith('http://'), {
         message: 'Valid https:// MCP connector payload is required.',
       }),
     authType: mcpAuthTypeSchema.optional().default('none'),
@@ -229,7 +311,7 @@ export const agentRunRequestSchema = z.object({
   actorId: workerActorIdSchema,
   boardTasks: z.array(z.unknown()).optional().default([]),
   checkpoint: z.string().nullable().optional(),
-  model: z.union([modelIdSchema, z.literal('default'), z.string().max(64)]).optional(),
+  model: z.union([modelIdSchema, z.literal('default'), z.string().max(96)]).optional(),
   agentOverrides: z.record(z.string(), z.unknown()).optional(),
   mcpConnectors: z.array(z.unknown()).optional().default([]),
 });

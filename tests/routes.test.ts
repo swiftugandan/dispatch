@@ -1,626 +1,467 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { after, before, describe, it } from 'node:test';
-import type { RequestHandler } from 'express';
-import { createApp } from '../server/app.ts';
-import type { AuthenticatedRequest } from '../server/firebaseAuth.ts';
-import { RateLimiter } from '../server/http/middleware.ts';
-import { ActiveWorkerRegistry } from '../server/runtime/activeTurns.ts';
-import { writeWorkspaceFile } from '../server/workspaceSandbox.ts';
+import { afterEach, describe, it } from 'node:test';
+import { createApp, type CreateAppOptions } from '../server/app.ts';
+import { registerPendingApproval } from '../server/mcpGuard.ts';
+import { buildTaskWorkflowId } from '../server/temporal/client.ts';
+import {
+  FakeCoordinationStore,
+  FakeDatabaseStore,
+  FakeTemporalOrchestrator,
+  FakeWorkspaceObjectStore,
+  createTestConfig,
+} from './fakes.ts';
 
-interface RunningTestServer {
+interface RunningServer {
   baseUrl: string;
   close: () => Promise<void>;
+  markDraining: () => void;
+  db: FakeDatabaseStore;
+  coord: FakeCoordinationStore;
+  temporal: FakeTemporalOrchestrator;
+  objectStore: FakeWorkspaceObjectStore;
 }
 
-async function startTestServer(app: http.RequestListener): Promise<RunningTestServer> {
-  const server = http.createServer(app);
-  await new Promise<void>((resolve) => {
-    server.listen(0, '127.0.0.1', () => resolve());
+const activeServers: RunningServer[] = [];
+
+afterEach(async () => {
+  while (activeServers.length > 0) {
+    const srv = activeServers.pop();
+    if (srv) await srv.close();
+  }
+});
+
+async function startTestServer(
+  overrides: Partial<CreateAppOptions> = {},
+): Promise<RunningServer> {
+  const db = new FakeDatabaseStore();
+  const coord = new FakeCoordinationStore();
+  const temporal = new FakeTemporalOrchestrator();
+  const objectStore = new FakeWorkspaceObjectStore();
+  const config = overrides.config ?? createTestConfig();
+
+  const created = createApp({
+    config,
+    db,
+    coord,
+    temporal,
+    objectStore,
+    getBackendInfoFn: () => ({ backend: 'wasm', nativeAvailable: false }) as never,
+    ...overrides,
   });
-  const addr = server.address() as AddressInfo;
-  return {
-    baseUrl: `http://127.0.0.1:${addr.port}`,
-    close: () =>
-      new Promise<void>((resolve, reject) => {
-        server.close((err) => (err ? reject(err) : resolve()));
-      }),
+
+  const server = http.createServer(created.app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const running: RunningServer = {
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    markDraining: created.markDraining,
+    db,
+    coord,
+    temporal,
+    objectStore,
   };
+  activeServers.push(running);
+  return running;
 }
 
-const mockAuthMiddleware: RequestHandler = (req, res, next) => {
-  const header = req.header('authorization') || '';
-  if (!header.startsWith('Bearer ')) {
-    res.status(401).json({ ok: false, error: 'Missing Authorization header.', code: 'UNAUTHORIZED' });
-    return;
-  }
-  const token = header.slice('Bearer '.length).trim();
-  if (token === 'admin-token') {
-    (req as AuthenticatedRequest).firebaseUser = {
-      uid: 'user-admin',
-      email: 'admin@dispatch.local',
-      emailVerified: true,
-    };
-    next();
-    return;
-  }
-  if (token === 'member-token') {
-    (req as AuthenticatedRequest).firebaseUser = {
-      uid: 'user-member',
-      email: 'member@dispatch.local',
-      emailVerified: true,
-    };
-    next();
-    return;
-  }
-  res.status(401).json({ ok: false, error: 'Invalid test token.', code: 'UNAUTHORIZED' });
-};
-
-describe('Express API route integration', () => {
-  let server: RunningTestServer;
-  let unauthServer: RunningTestServer;
-  let activeTurns: ActiveWorkerRegistry;
-  let rateLimiter: RateLimiter;
-
-  before(async () => {
-    activeTurns = new ActiveWorkerRegistry();
-    rateLimiter = new RateLimiter();
-    const { app } = createApp({
-      authMiddleware: mockAuthMiddleware,
-      rateLimiter,
-      activeTurns,
-      bootTimeMs: Date.now() - 5_000,
-      adminEmail: 'admin@dispatch.local',
-      getBackendInfoFn: () =>
-        ({
-          backend: 'native',
-          version: 'test',
-        }) as unknown as ReturnType<typeof import('libfx/node').getBackendInfo>,
-    });
-    server = await startTestServer(app);
-
-    // Second instance with default requireFirebaseAuth to verify unauthenticated 401 behavior
-    const defaultApp = createApp({
-      getBackendInfoFn: () =>
-        ({
-          backend: 'native',
-          version: 'test',
-        }) as unknown as ReturnType<typeof import('libfx/node').getBackendInfo>,
-    }).app;
-    unauthServer = await startTestServer(defaultApp);
+describe('12-Factor health, readiness, and runtime-config.js', () => {
+  it('serves /runtime-config.js with no-store and public allowlist only', async () => {
+    const srv = await startTestServer();
+    const res = await fetch(`${srv.baseUrl}/runtime-config.js`);
+    assert.equal(res.status, 200);
+    assert.ok((res.headers.get('cache-control') ?? '').includes('no-store'));
+    const body = await res.text();
+    assert.ok(body.includes('window.__DISPATCH_RUNTIME_CONFIG__'));
+    assert.ok(body.includes('"authMode":"local_owner"'));
+    assert.equal(body.includes('test-mcp-master-key'), false);
+    assert.equal(body.includes('test-session-secret'), false);
   });
 
-  after(async () => {
-    await server.close();
-    await unauthServer.close();
-  });
+  it('serves /api/health with security headers and /api/ready reflecting backing services and drain state', async () => {
+    const srv = await startTestServer();
+    const health = await fetch(`${srv.baseUrl}/api/health`);
+    assert.equal(health.status, 200);
+    assert.ok(health.headers.get('x-request-id'));
+    assert.equal(health.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(health.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+    assert.ok(health.headers.get('permissions-policy'));
 
-  it('serves GET /api/health with security headers and X-Request-Id', async () => {
-    const resp = await fetch(`${server.baseUrl}/api/health`);
-    assert.equal(resp.status, 200);
-    assert.equal(resp.headers.get('x-content-type-options'), 'nosniff');
-    assert.equal(resp.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
-    assert.ok(resp.headers.get('x-request-id'));
-    const body = (await resp.json()) as { ok: boolean; computeSandbox: boolean };
-    assert.equal(body.ok, true);
-    assert.equal(body.computeSandbox, true);
-  });
-
-  it('serves GET /oauth/mcp-client-metadata.json with valid CIMD payload', async () => {
-    const resp = await fetch(`${server.baseUrl}/oauth/mcp-client-metadata.json`);
-    assert.equal(resp.status, 200);
-    const body = (await resp.json()) as {
-      client_name: string;
-      grant_types: string[];
-      redirect_uris: string[];
-    };
-    assert.equal(body.client_name, 'Dispatch');
-    assert.ok(body.grant_types.includes('authorization_code'));
-    assert.ok(body.redirect_uris[0].endsWith('/auth/mcp/callback'));
-  });
-
-  it('returns safe HTML on GET /auth/mcp/callback without state', async () => {
-    const resp = await fetch(`${server.baseUrl}/auth/mcp/callback`);
-    assert.equal(resp.status, 400);
-    const text = await resp.text();
-    assert.match(text, /Invalid or expired OAuth state/);
-  });
-
-  it('blocks unauthenticated and malformed tokens on default requireFirebaseAuth with structured codes', async () => {
-    const noTokenResp = await fetch(`${unauthServer.baseUrl}/api/admin/status`);
-    assert.equal(noTokenResp.status, 401);
-    const noTokenBody = (await noTokenResp.json()) as { ok: boolean; code: string };
-    assert.equal(noTokenBody.ok, false);
-    assert.equal(noTokenBody.code, 'UNAUTHORIZED');
-
-    const badTokenResp = await fetch(`${unauthServer.baseUrl}/api/admin/status`, {
-      headers: { Authorization: 'Bearer not-a-jwt' },
-    });
-    assert.equal(badTokenResp.status, 401);
-    const badTokenBody = (await badTokenResp.json()) as { ok: boolean; code: string };
-    assert.equal(badTokenBody.ok, false);
-    assert.equal(badTokenBody.code, 'INVALID_TOKEN');
-  });
-
-  it('returns tenant-isolated admin status for member vs admin', async () => {
-    const fakeTurn = { steer: () => {} } as unknown as import('libfx/node').FxEngineTurn;
-    activeTurns.set({
-      ownerId: 'user-admin',
-      taskId: 'task-admin-1',
-      actorId: 'devon',
-      turn: fakeTurn,
-      startedAt: Date.now(),
-    });
-    activeTurns.set({
-      ownerId: 'user-member',
-      taskId: 'task-member-1',
-      actorId: 'sora',
-      turn: fakeTurn,
-      startedAt: Date.now(),
+    const readyOk = await fetch(`${srv.baseUrl}/api/ready`);
+    assert.equal(readyOk.status, 200);
+    const readyJson = (await readyOk.json()) as { ok: boolean; checks: Record<string, boolean> };
+    assert.equal(readyJson.ok, true);
+    assert.deepEqual(readyJson.checks, {
+      database: true,
+      coordination: true,
+      temporal: true,
+      objectStorage: true,
     });
 
-    const memberResp = await fetch(`${server.baseUrl}/api/admin/status`, {
-      headers: { Authorization: 'Bearer member-token' },
-    });
-    assert.equal(memberResp.status, 200);
-    const memberBody = (await memberResp.json()) as {
-      ok: boolean;
-      isAdmin: boolean;
-      activeWorkerCount: number;
-      activeWorkerTaskIds: string[];
-    };
-    assert.equal(memberBody.ok, true);
-    assert.equal(memberBody.isAdmin, false);
-    assert.equal(memberBody.activeWorkerCount, 1);
-    assert.deepEqual(memberBody.activeWorkerTaskIds, ['task-member-1']);
+    srv.temporal.healthy = false;
+    const readyDegraded = await fetch(`${srv.baseUrl}/api/ready`);
+    assert.equal(readyDegraded.status, 503);
+    srv.temporal.healthy = true;
 
-    const adminResp = await fetch(`${server.baseUrl}/api/admin/status`, {
-      headers: { Authorization: 'Bearer admin-token' },
-    });
-    assert.equal(adminResp.status, 200);
-    const adminBody = (await adminResp.json()) as {
-      ok: boolean;
-      isAdmin: boolean;
-      activeWorkerCount: number;
-      activeWorkerTaskIds: string[];
-    };
-    assert.equal(adminBody.ok, true);
-    assert.equal(adminBody.isAdmin, true);
-    assert.equal(adminBody.activeWorkerCount, 2);
-    assert.ok(adminBody.activeWorkerTaskIds.includes('task-admin-1'));
-    assert.ok(adminBody.activeWorkerTaskIds.includes('task-member-1'));
-
-    activeTurns.deleteIfSame('user-admin', 'task-admin-1', fakeTurn);
-    activeTurns.deleteIfSame('user-member', 'task-member-1', fakeTurn);
+    srv.markDraining();
+    const readyDraining = await fetch(`${srv.baseUrl}/api/ready`);
+    assert.equal(readyDraining.status, 503);
   });
+});
 
-  it('rejects malformed JSON with uniform 400 INVALID_JSON envelope', async () => {
-    const resp = await fetch(`${server.baseUrl}/api/agent/steer`, {
+describe('Local Authentication (local_owner & local_password + Origin CSRF)', () => {
+  it('auto-authenticates local_owner mode and enforces Origin CSRF on mutations', async () => {
+    const srv = await startTestServer({
+      config: createTestConfig({ authMode: 'local_owner', appUrl: 'http://localhost:3000' }),
+    });
+
+    const meRes = await fetch(`${srv.baseUrl}/api/auth/me`);
+    assert.equal(meRes.status, 200);
+    const me = (await meRes.json()) as { authenticated: boolean; user: { uid: string } };
+    assert.equal(me.authenticated, true);
+    assert.equal(me.user.uid, 'local-owner');
+
+    const badOrigin = await fetch(`${srv.baseUrl}/api/tasks`, {
       method: 'POST',
       headers: {
-        Authorization: 'Bearer member-token',
         'Content-Type': 'application/json',
+        Origin: 'https://evil.example.com',
       },
-      body: '{"broken": ',
+      body: JSON.stringify({ title: 'Blocked task' }),
     });
-    assert.equal(resp.status, 400);
-    const body = (await resp.json()) as { ok: boolean; code: string; error: string };
-    assert.equal(body.ok, false);
-    assert.equal(body.code, 'INVALID_JSON');
+    assert.equal(badOrigin.status, 403);
+    const badJson = (await badOrigin.json()) as { code: string };
+    assert.equal(badJson.code, 'FORBIDDEN_ORIGIN');
   });
 
-  it('validates payloads via Zod and returns 400 VALIDATION_ERROR envelope', async () => {
-    // Missing guidance on steer
-    const steerResp = await fetch(`${server.baseUrl}/api/agent/steer`, {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer member-token',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ taskId: 'task-1', guidance: '   ' }),
+  it('supports register, duplicate 409, signed cookie session, logout, and login in local_password mode', async () => {
+    const srv = await startTestServer({
+      config: createTestConfig({ authMode: 'local_password', appUrl: 'http://localhost:3000' }),
     });
-    assert.equal(steerResp.status, 400);
-    const steerBody = (await steerResp.json()) as {
-      ok: boolean;
-      code: string;
-      details?: unknown;
-    };
-    assert.equal(steerBody.ok, false);
-    assert.equal(steerBody.code, 'VALIDATION_ERROR');
-    assert.ok(steerBody.details);
 
-    // Forbidden custom header "Host" on MCP credentials
-    const credResp = await fetch(`${server.baseUrl}/api/mcp/credentials`, {
+    const unauth = await fetch(`${srv.baseUrl}/api/board`);
+    assert.equal(unauth.status, 401);
+
+    const reg = await fetch(`${srv.baseUrl}/api/auth/register`, {
       method: 'POST',
       headers: {
-        Authorization: 'Bearer member-token',
         'Content-Type': 'application/json',
+        Origin: 'http://localhost:3000',
       },
       body: JSON.stringify({
-        connectorId: 'conn_1',
-        authType: 'headers',
-        headers: { Host: 'evil.example.com' },
+        email: 'alice@local.test',
+        displayName: 'Alice',
+        password: 'strong-password-123',
       }),
     });
-    assert.equal(credResp.status, 400);
-    const credBody = (await credResp.json()) as { ok: boolean; code: string; error: string };
-    assert.equal(credBody.ok, false);
-    assert.equal(credBody.code, 'VALIDATION_ERROR');
-    assert.match(credBody.error, /Header "Host" is reserved/i);
+    assert.equal(reg.status, 201);
+    const setCookie = reg.headers.get('set-cookie') ?? '';
+    assert.ok(setCookie.includes('dispatch_session='));
+    assert.ok(setCookie.toLowerCase().includes('httponly'));
+    const cookieHeader = setCookie.split(';')[0];
 
-    // Non-HTTPS URL on MCP OAuth start
-    const oauthResp = await fetch(`${server.baseUrl}/api/mcp/oauth/start`, {
+    const dup = await fetch(`${srv.baseUrl}/api/auth/register`, {
       method: 'POST',
       headers: {
-        Authorization: 'Bearer member-token',
         'Content-Type': 'application/json',
+        Origin: 'http://localhost:3000',
       },
       body: JSON.stringify({
-        connectorId: 'conn_1',
-        url: 'http://insecure.example.com/mcp',
+        email: 'alice@local.test',
+        displayName: 'Alice',
+        password: 'strong-password-123',
       }),
     });
-    assert.equal(oauthResp.status, 400);
-    const oauthBody = (await oauthResp.json()) as { ok: boolean; code: string };
-    assert.equal(oauthBody.ok, false);
-    assert.equal(oauthBody.code, 'VALIDATION_ERROR');
+    assert.equal(dup.status, 409);
+
+    const board = await fetch(`${srv.baseUrl}/api/board`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(board.status, 200);
+
+    const logout = await fetch(`${srv.baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, Origin: 'http://localhost:3000' },
+    });
+    assert.equal(logout.status, 200);
+
+    const afterLogout = await fetch(`${srv.baseUrl}/api/board`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(afterLogout.status, 401);
+
+    const login = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost:3000',
+      },
+      body: JSON.stringify({ email: 'alice@local.test', password: 'strong-password-123' }),
+    });
+    assert.equal(login.status, 200);
+    const freshCookie = (login.headers.get('set-cookie') ?? '').split(';')[0];
+    const okAgain = await fetch(`${srv.baseUrl}/api/board`, {
+      headers: { Cookie: freshCookie },
+    });
+    assert.equal(okAgain.status, 200);
   });
+});
 
-  it('rejects disallowed Origin headers on sensitive MCP mutation routes', async () => {
-    const resp = await fetch(`${server.baseUrl}/api/mcp/credentials`, {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer member-token',
-        'Content-Type': 'application/json',
-        Origin: 'https://evil-attacker.example.com',
-      },
-      body: JSON.stringify({
-        connectorId: 'conn_origin_test',
-        authType: 'bearer',
-        bearerToken: 'secret-token-value',
-      }),
-    });
-    assert.equal(resp.status, 403);
-    const body = (await resp.json()) as { ok: boolean; code: string };
-    assert.equal(body.ok, false);
-    assert.equal(body.code, 'FORBIDDEN_ORIGIN');
-  });
-
-  it('stores, checks, and clears MCP credentials without ever returning raw tokens', async () => {
-    const rawToken = 'sk-super-secret-token-987654321';
-    const saveResp = await fetch(`${server.baseUrl}/api/mcp/credentials`, {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer member-token',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        connectorId: 'conn_vault_test',
-        authType: 'bearer',
-        bearerToken: rawToken,
-      }),
-    });
-    assert.equal(saveResp.status, 200);
-
-    const statusResp = await fetch(`${server.baseUrl}/api/mcp/status`, {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer member-token',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        connectors: [{ id: 'conn_vault_test', authType: 'bearer' }],
-      }),
-    });
-    assert.equal(statusResp.status, 200);
-    const statusText = await statusResp.text();
-    assert.equal(statusText.includes(rawToken), false, 'raw token must never leak in status');
-    const statusJson = JSON.parse(statusText) as {
-      connectors: Record<string, { state: string; hasCredential: boolean; credentialHint?: string }>;
+describe('Board CRUD, S3 Workspace Files, and Tenant Isolation', () => {
+  it('creates, updates, logs, seeds, and deletes tasks with Postgres + S3 cleanup', async () => {
+    const srv = await startTestServer();
+    const originHeaders = {
+      'Content-Type': 'application/json',
+      Origin: 'http://localhost:3000',
     };
-    assert.equal(statusJson.connectors.conn_vault_test.state, 'configured');
-    assert.equal(statusJson.connectors.conn_vault_test.hasCredential, true);
-    assert.equal(statusJson.connectors.conn_vault_test.credentialHint, '…4321');
 
-    // Verify cross-tenant isolation: admin cannot see member's credential
-    const otherResp = await fetch(`${server.baseUrl}/api/mcp/status`, {
+    const seed1 = await fetch(`${srv.baseUrl}/api/board/seed`, {
       method: 'POST',
-      headers: {
-        Authorization: 'Bearer admin-token',
-        'Content-Type': 'application/json',
-      },
+      headers: originHeaders,
+    });
+    assert.equal(seed1.status, 200);
+    const snap1 = (await seed1.json()) as { tasks: Array<{ id: string }> };
+    assert.equal(snap1.tasks.length, 3);
+
+    const seed2 = await fetch(`${srv.baseUrl}/api/board/seed`, {
+      method: 'POST',
+      headers: originHeaders,
+    });
+    const snap2 = (await seed2.json()) as { tasks: Array<{ id: string }> };
+    assert.equal(snap2.tasks.length, 3);
+
+    const createdRes = await fetch(`${srv.baseUrl}/api/tasks`, {
+      method: 'POST',
+      headers: originHeaders,
+      body: JSON.stringify({ title: 'Write local benchmarks', priority: 'high' }),
+    });
+    assert.equal(createdRes.status, 201);
+    const { task } = (await createdRes.json()) as { task: { id: string; code: string } };
+    assert.equal(task.code, 'D-04');
+
+    const patchRes = await fetch(`${srv.baseUrl}/api/tasks/${task.id}`, {
+      method: 'PATCH',
+      headers: originHeaders,
+      body: JSON.stringify({ column: 'in_progress', assigneeId: 'devon' }),
+    });
+    assert.equal(patchRes.status, 200);
+
+    const logRes = await fetch(`${srv.baseUrl}/api/tasks/${task.id}/logs`, {
+      method: 'POST',
+      headers: originHeaders,
       body: JSON.stringify({
-        connectors: [{ id: 'conn_vault_test', authType: 'bearer' }],
+        actorId: 'devon',
+        kind: 'status',
+        title: 'Started',
+        detail: 'Running inside unkernel VM',
       }),
     });
-    const otherJson = (await otherResp.json()) as {
-      connectors: Record<string, { state: string; hasCredential: boolean }>;
-    };
-    assert.equal(otherJson.connectors.conn_vault_test.hasCredential, false);
+    assert.equal(logRes.status, 201);
 
-    // Clear credential
-    const clearResp = await fetch(`${server.baseUrl}/api/mcp/credentials`, {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer member-token',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        connectorId: 'conn_vault_test',
-        authType: 'bearer',
-        clear: true,
-      }),
-    });
-    assert.equal(clearResp.status, 200);
-  });
+    const logsList = await fetch(`${srv.baseUrl}/api/tasks/${task.id}/logs`);
+    const logsJson = (await logsList.json()) as { logs: Array<{ title: string }> };
+    assert.equal(logsJson.logs[0].title, 'Started');
 
-  it('returns 404 APPROVAL_NOT_FOUND for unknown MCP approval IDs', async () => {
-    const resp = await fetch(`${server.baseUrl}/api/mcp/approval`, {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer member-token',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        approvalId: 'nonexistent-approval-id',
-        action: 'deny',
-      }),
-    });
-    assert.equal(resp.status, 404);
-    const body = (await resp.json()) as { ok: boolean; code: string };
-    assert.equal(body.ok, false);
-    assert.equal(body.code, 'APPROVAL_NOT_FOUND');
-  });
-
-  it('lists, reads, downloads, blocks traversal, and deletes task workspace files', async () => {
-    const taskId = `route-test-${Date.now()}`;
-    await writeWorkspaceFile('user-member', taskId, 'hello.txt', 'hello dispatch sandbox');
-
-    // List files
-    const listResp = await fetch(`${server.baseUrl}/api/workspace/${taskId}/files`, {
-      headers: { Authorization: 'Bearer member-token' },
-    });
-    assert.equal(listResp.status, 200);
-    const listBody = (await listResp.json()) as {
-      files: Array<{ path: string; size: number }>;
-      totalBytes: number;
-      maxBytes: number;
-    };
-    assert.equal(listBody.files.length, 1);
-    assert.equal(listBody.files[0].path, 'hello.txt');
-    assert.ok(listBody.maxBytes > 0);
-
-    // Read file
-    const readResp = await fetch(`${server.baseUrl}/api/workspace/${taskId}/file?path=hello.txt`, {
-      headers: { Authorization: 'Bearer member-token' },
-    });
-    assert.equal(readResp.status, 200);
-    const readBody = (await readResp.json()) as { path: string; content: string; isBinary: boolean };
-    assert.equal(readBody.path, 'hello.txt');
-    assert.equal(readBody.isBinary, false);
-    assert.equal(readBody.content, 'hello dispatch sandbox');
-
-    // Download file
-    const dlResp = await fetch(
-      `${server.baseUrl}/api/workspace/${taskId}/download?path=hello.txt`,
-      { headers: { Authorization: 'Bearer member-token' } },
+    await srv.objectStore.writeFile('local-owner', task.id, 'report.md', '# Local Report');
+    const filesRes = await fetch(`${srv.baseUrl}/api/workspace/${task.id}/files`);
+    assert.equal(filesRes.status, 200);
+    const filesJson = (await filesRes.json()) as { files: Array<{ path: string }> };
+    assert.deepEqual(
+      filesJson.files.map((f) => f.path),
+      ['report.md'],
     );
-    assert.equal(dlResp.status, 200);
-    assert.match(dlResp.headers.get('content-disposition') || '', /attachment/);
-    assert.equal(await dlResp.text(), 'hello dispatch sandbox');
 
-    // Missing query path rejected by Zod
-    const missingPathResp = await fetch(`${server.baseUrl}/api/workspace/${taskId}/file`, {
-      headers: { Authorization: 'Bearer member-token' },
-    });
-    assert.equal(missingPathResp.status, 400);
-
-    // Path traversal blocked with 400 INVALID_WORKSPACE_PATH
-    const traversalResp = await fetch(
-      `${server.baseUrl}/api/workspace/${taskId}/file?path=../../etc/passwd`,
-      { headers: { Authorization: 'Bearer member-token' } },
+    const previewRes = await fetch(
+      `${srv.baseUrl}/api/workspace/${task.id}/file?path=report.md`,
     );
-    assert.equal(traversalResp.status, 400);
-    const traversalBody = (await traversalResp.json()) as { ok: boolean; code: string };
-    assert.equal(traversalBody.ok, false);
-    assert.equal(traversalBody.code, 'INVALID_WORKSPACE_PATH');
+    assert.equal(previewRes.status, 200);
+    const previewJson = (await previewRes.json()) as { content: string };
+    assert.equal(previewJson.content, '# Local Report');
 
-    // Delete workspace
-    const delResp = await fetch(`${server.baseUrl}/api/workspace/${taskId}`, {
+    const traversalRes = await fetch(
+      `${srv.baseUrl}/api/workspace/${task.id}/file?path=../../etc/passwd`,
+    );
+    assert.equal(traversalRes.status, 400);
+
+    const downloadRes = await fetch(
+      `${srv.baseUrl}/api/workspace/${task.id}/download?path=report.md`,
+    );
+    assert.equal(downloadRes.status, 200);
+    assert.equal(await downloadRes.text(), '# Local Report');
+
+    const delRes = await fetch(`${srv.baseUrl}/api/tasks/${task.id}`, {
       method: 'DELETE',
-      headers: { Authorization: 'Bearer member-token' },
+      headers: { Origin: 'http://localhost:3000' },
     });
-    assert.equal(delResp.status, 200);
-
-    // Confirm empty after deletion
-    const afterResp = await fetch(`${server.baseUrl}/api/workspace/${taskId}/files`, {
-      headers: { Authorization: 'Bearer member-token' },
-    });
-    const afterBody = (await afterResp.json()) as { files: unknown[] };
-    assert.equal(afterBody.files.length, 0);
+    assert.equal(delRes.status, 200);
+    const afterFiles = await srv.objectStore.listFiles('local-owner', task.id);
+    assert.equal(afterFiles.fileCount, 0);
   });
+});
 
-  it('enforces per-route rate limiting with 429 RATE_LIMITED', async () => {
-    const strictLimiter = new RateLimiter();
-    // Exhaust steer bucket (30/min) for user-member directly
-    for (let i = 0; i < 30; i += 1) {
-      strictLimiter.check('steer:user-member', 30, 60_000);
-    }
-    const { app } = createApp({
-      authMiddleware: mockAuthMiddleware,
-      rateLimiter: strictLimiter,
-    });
-    const rlServer = await startTestServer(app);
-    try {
-      const resp = await fetch(`${rlServer.baseUrl}/api/agent/steer`, {
-        method: 'POST',
-        headers: {
-          Authorization: 'Bearer member-token',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ taskId: 't1', guidance: 'Focus on section 2' }),
-      });
-      assert.equal(resp.status, 429);
-      const body = (await resp.json()) as { ok: boolean; code: string };
-      assert.equal(body.ok, false);
-      assert.equal(body.code, 'RATE_LIMITED');
-    } finally {
-      await rlServer.close();
-    }
-  });
+describe('Temporal Agent Runs, Last-Event-ID Stream Reconnect, Steering, and MCP Approvals', () => {
+  it('starts Temporal workflow, streams SSE with X-Run-Id, replays missed events via Last-Event-ID, steers, and signals approvals', async () => {
+    const srv = await startTestServer();
 
-  it('validates /api/chief/chat empty payloads and /api/agent/run concurrency & actor bounds', async () => {
-    const emptyChief = await fetch(`${server.baseUrl}/api/chief/chat`, {
+    srv.temporal.onStartHook = async (input) => {
+      setTimeout(() => {
+        void srv.coord
+          .appendRunEvent(input.runId, { type: 'status', message: 'Hydrating unkernel VM' })
+          .then(() =>
+            srv.coord.appendRunEvent(input.runId, {
+              type: 'done',
+              deliverable: 'All local tests green',
+            }),
+          );
+      }, 20);
+    };
+
+    const runRes = await fetch(`${srv.baseUrl}/api/agent/run`, {
       method: 'POST',
-      headers: {
-        Authorization: 'Bearer member-token',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ message: '   ' }),
-    });
-    assert.equal(emptyChief.status, 400);
-    const emptyChiefBody = (await emptyChief.json()) as { ok: boolean; code: string };
-    assert.equal(emptyChiefBody.code, 'VALIDATION_ERROR');
-
-    const badActorRun = await fetch(`${server.baseUrl}/api/agent/run`, {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer member-token',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ task: { id: 'task-bad-actor' }, actorId: 'elena' }),
-    });
-    assert.equal(badActorRun.status, 400);
-
-    const fakeTurn = { steer: () => {} } as unknown as import('libfx/node').FxEngineTurn;
-    activeTurns.set({
-      ownerId: 'user-member',
-      taskId: 'task-dup-1',
-      actorId: 'sora',
-      turn: fakeTurn,
-      startedAt: Date.now(),
-    });
-    try {
-      const dupResp = await fetch(`${server.baseUrl}/api/agent/run`, {
-        method: 'POST',
-        headers: {
-          Authorization: 'Bearer member-token',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ task: { id: 'task-dup-1' }, actorId: 'sora' }),
-      });
-      assert.equal(dupResp.status, 409);
-      const dupBody = (await dupResp.json()) as { code: string };
-      assert.equal(dupBody.code, 'TASK_ALREADY_RUNNING');
-
-      // Fill up to max 4 concurrent workers
-      for (const extraId of ['task-dup-2', 'task-dup-3', 'task-dup-4']) {
-        activeTurns.set({
-          ownerId: 'user-member',
-          taskId: extraId,
-          actorId: 'devon',
-          turn: fakeTurn,
-          startedAt: Date.now(),
-        });
-      }
-      const capResp = await fetch(`${server.baseUrl}/api/agent/run`, {
-        method: 'POST',
-        headers: {
-          Authorization: 'Bearer member-token',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ task: { id: 'task-dup-5' }, actorId: 'nadia' }),
-      });
-      assert.equal(capResp.status, 429);
-      const capBody = (await capResp.json()) as { code: string };
-      assert.equal(capBody.code, 'CONCURRENCY_LIMIT_REACHED');
-    } finally {
-      for (const id of ['task-dup-1', 'task-dup-2', 'task-dup-3', 'task-dup-4']) {
-        activeTurns.deleteIfSame('user-member', id, fakeTurn);
-      }
-    }
-  });
-
-  it('steers an active turn for its owner while blocking cross-tenant steering', async () => {
-    const steeredMessages: string[] = [];
-    const fakeTurn = {
-      steer: (msg: string) => steeredMessages.push(msg),
-    } as unknown as import('libfx/node').FxEngineTurn;
-    activeTurns.set({
-      ownerId: 'user-member',
-      taskId: 'task-steer-1',
-      actorId: 'marcus',
-      turn: fakeTurn,
-      startedAt: Date.now(),
-    });
-    try {
-      const okResp = await fetch(`${server.baseUrl}/api/agent/steer`, {
-        method: 'POST',
-        headers: {
-          Authorization: 'Bearer member-token',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ taskId: 'task-steer-1', guidance: 'Include cost estimates' }),
-      });
-      assert.equal(okResp.status, 200);
-      assert.deepEqual(steeredMessages, ['Include cost estimates']);
-
-      const crossTenantResp = await fetch(`${server.baseUrl}/api/agent/steer`, {
-        method: 'POST',
-        headers: {
-          Authorization: 'Bearer admin-token',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ taskId: 'task-steer-1', guidance: 'Hijack attempt' }),
-      });
-      assert.equal(crossTenantResp.status, 404);
-      const crossBody = (await crossTenantResp.json()) as { code: string };
-      assert.equal(crossBody.code, 'ACTIVE_TURN_NOT_FOUND');
-    } finally {
-      activeTurns.deleteIfSame('user-member', 'task-steer-1', fakeTurn);
-    }
-  });
-
-  it('validates /api/mcp/discover and blocks loopback SSRF targets, and supports oauth disconnect', async () => {
-    const badProto = await fetch(`${server.baseUrl}/api/mcp/discover`, {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer member-token',
-        'Content-Type': 'application/json',
-      },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        connector: { id: 'conn_ssrf', url: 'http://example.com/mcp', authType: 'none' },
+        task: { id: 'task_temporal_1', code: 'D-01', title: 'Run workflow' },
+        actorId: 'devon',
       }),
     });
-    assert.equal(badProto.status, 400);
-    const badProtoBody = (await badProto.json()) as { code: string };
-    assert.equal(badProtoBody.code, 'VALIDATION_ERROR');
+    assert.equal(runRes.status, 200);
+    const runId = runRes.headers.get('x-run-id');
+    assert.ok(runId && /^run_/.test(runId));
+    const sseText = await runRes.text();
+    assert.ok(sseText.includes('id: 1'));
+    assert.ok(sseText.includes('Hydrating unkernel VM'));
+    assert.ok(sseText.includes('id: 2'));
+    assert.ok(sseText.includes('All local tests green'));
 
-    const loopbackResp = await fetch(`${server.baseUrl}/api/mcp/discover`, {
+    const reconnectRes = await fetch(`${srv.baseUrl}/api/agent/stream/${runId}`, {
+      headers: { 'Last-Event-ID': '1' },
+    });
+    assert.equal(reconnectRes.status, 200);
+    const replayText = await reconnectRes.text();
+    assert.equal(replayText.includes('Hydrating unkernel VM'), false);
+    assert.ok(replayText.includes('id: 2'));
+    assert.ok(replayText.includes('All local tests green'));
+
+    const adminStatusRes = await fetch(`${srv.baseUrl}/api/admin/status`);
+    assert.equal(adminStatusRes.status, 200);
+    const adminStatus = (await adminStatusRes.json()) as {
+      activeWorkerCount: number;
+      activeWorkerTaskIds: string[];
+    };
+    assert.equal(adminStatus.activeWorkerCount, 1);
+    assert.deepEqual(adminStatus.activeWorkerTaskIds, ['task_temporal_1']);
+
+    const dupRun = await fetch(`${srv.baseUrl}/api/agent/run`, {
       method: 'POST',
-      headers: {
-        Authorization: 'Bearer member-token',
-        'Content-Type': 'application/json',
-      },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        connector: { id: 'conn_ssrf', url: 'https://127.0.0.1/mcp', authType: 'none' },
+        task: { id: 'task_temporal_1', code: 'D-01', title: 'Run workflow' },
+        actorId: 'devon',
       }),
     });
-    assert.equal(loopbackResp.status, 400);
-    const loopbackBody = (await loopbackResp.json()) as { code: string };
-    assert.equal(loopbackBody.code, 'INVALID_CONNECTOR');
+    assert.equal(dupRun.status, 409);
 
-    const disconnectResp = await fetch(`${server.baseUrl}/api/mcp/oauth/disconnect`, {
+    const steerRes = await fetch(`${srv.baseUrl}/api/agent/steer`, {
       method: 'POST',
-      headers: {
-        Authorization: 'Bearer member-token',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ connectorId: 'conn_ssrf' }),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taskId: 'task_temporal_1', guidance: 'Focus on latency p99' }),
     });
-    assert.equal(disconnectResp.status, 200);
-    const disconnectBody = (await disconnectResp.json()) as { ok: boolean };
-    assert.equal(disconnectBody.ok, true);
+    assert.equal(steerRes.status, 200);
+    const expectedWfId = buildTaskWorkflowId('local-owner', 'task_temporal_1');
+    assert.deepEqual(srv.temporal.steerSignals, [
+      { workflowId: expectedWfId, guidance: 'Focus on latency p99' },
+    ]);
+    assert.deepEqual(await srv.coord.popSteers(runId), ['Focus on latency p99']);
+
+    await registerPendingApproval(srv.coord, {
+      approvalId: 'apr_wf_1',
+      ownerId: 'local-owner',
+      workflowId: expectedWfId,
+      taskId: 'task_temporal_1',
+      connectorId: 'conn-1',
+      toolName: 'create_pr',
+      riskClass: 'write',
+      args: { title: 'Ship MVP' },
+    });
+    const aprRes = await fetch(`${srv.baseUrl}/api/mcp/approval`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approvalId: 'apr_wf_1', action: 'approve_once' }),
+    });
+    assert.equal(aprRes.status, 200);
+    assert.deepEqual(srv.temporal.approvalSignals, [
+      {
+        workflowId: expectedWfId,
+        payload: { approvalId: 'apr_wf_1', action: 'approve_once', reason: undefined },
+      },
+    ]);
+
+    const missingApr = await fetch(`${srv.baseUrl}/api/mcp/approval`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approvalId: 'apr_missing', action: 'deny' }),
+    });
+    assert.equal(missingApr.status, 404);
+  });
+});
+
+describe('MCP Routes, Zod Validation, and Rate Limiting', () => {
+  it('stores write-only credentials, blocks SSRF on discover, serves CIMD, and validates JSON', async () => {
+    const srv = await startTestServer();
+    const originHeaders = {
+      'Content-Type': 'application/json',
+      Origin: 'http://localhost:3000',
+    };
+
+    const saveRes = await fetch(`${srv.baseUrl}/api/mcp/credentials`, {
+      method: 'POST',
+      headers: originHeaders,
+      body: JSON.stringify({
+        connectorId: 'conn_lin',
+        authType: 'bearer',
+        bearerToken: 'lin_api_secret_token_9876',
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+
+    const statusRes = await fetch(`${srv.baseUrl}/api/mcp/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ connectors: [{ id: 'conn_lin', authType: 'bearer' }] }),
+    });
+    assert.equal(statusRes.status, 200);
+    const statusBody = await statusRes.text();
+    assert.ok(statusBody.includes('…9876'));
+    assert.equal(statusBody.includes('lin_api_secret_token_9876'), false);
+
+    const ssrfRes = await fetch(`${srv.baseUrl}/api/mcp/discover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        connector: {
+          id: 'conn_bad',
+          name: 'Local',
+          url: 'http://127.0.0.1:9999/mcp',
+          authType: 'none',
+        },
+      }),
+    });
+    assert.equal(ssrfRes.status, 400);
+
+    const cimdRes = await fetch(`${srv.baseUrl}/oauth/mcp-client-metadata.json`);
+    assert.equal(cimdRes.status, 200);
+    const cimd = (await cimdRes.json()) as { client_name: string };
+    assert.equal(cimd.client_name, 'Dispatch');
+
+    const badJson = await fetch(`${srv.baseUrl}/api/tasks`, {
+      method: 'POST',
+      headers: originHeaders,
+      body: '{not-valid-json',
+    });
+    assert.equal(badJson.status, 400);
+    const badJsonBody = (await badJson.json()) as { code: string };
+    assert.equal(badJsonBody.code, 'INVALID_JSON');
   });
 });

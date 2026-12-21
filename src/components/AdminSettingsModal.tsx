@@ -34,7 +34,6 @@ interface AdminSettingsModalProps {
   taskCount: number;
   doneCount: number;
   messageCount: number;
-  getIdToken: () => Promise<string>;
   onSaveSettings: (nextDisplayName: string, nextSettings: WorkspaceSettingsDTO) => Promise<void>;
   onSaveAgentOverride: (override: AgentOverrideDTO) => Promise<void>;
   onResetAgentOverride: (actorId: ActorId) => Promise<void>;
@@ -73,7 +72,6 @@ export function AdminSettingsModal({
   taskCount,
   doneCount,
   messageCount,
-  getIdToken,
   onSaveSettings,
   onSaveAgentOverride,
   onResetAgentOverride,
@@ -146,9 +144,8 @@ export function AdminSettingsModal({
     setLoadingStatus(true);
     setStatusError(null);
     try {
-      const idToken = await getIdToken();
       const resp = await fetch('/api/admin/status', {
-        headers: { Authorization: `Bearer ${idToken}` },
+        credentials: 'same-origin',
       });
       const json = (await resp.json()) as AdminStatusResponse & { error?: string };
       if (!resp.ok || !json.ok) {
@@ -160,7 +157,7 @@ export function AdminSettingsModal({
     } finally {
       setLoadingStatus(false);
     }
-  }, [getIdToken]);
+  }, []);
 
   useEffect(() => {
     if (open && (activeTab === 'compute' || activeTab === 'data')) {
@@ -514,7 +511,6 @@ export function AdminSettingsModal({
             {activeTab === 'connectors' && (
               <McpConnectorsPanel
                 connectors={mcpConnectors}
-                getIdToken={getIdToken}
                 onSaveConnector={onSaveMcpConnector}
                 onToggleConnectorEnabled={onToggleMcpConnectorEnabled}
                 onDeleteConnector={onDeleteMcpConnector}

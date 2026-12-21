@@ -201,7 +201,10 @@ export async function readLiveUrl(rawUrl: string): Promise<{
   };
 }
 
-export function buildLiveResearchTools(onProgress?: (status: string) => void): FxTool[] {
+export function buildLiveResearchTools(
+  onProgress?: (status: string) => void,
+  options: { offlineMode?: boolean } = {},
+): FxTool[] {
   return [
     {
       name: 'web_search',
@@ -219,6 +222,12 @@ export function buildLiveResearchTools(onProgress?: (status: string) => void): F
         required: ['query'],
       },
       execute: async (input: Record<string, unknown>) => {
+        if (options.offlineMode) {
+          return {
+            offlineMode: true,
+            error: 'OFFLINE_MODE is enabled on this local Dispatch instance. External web search is disabled.',
+          };
+        }
         const query = clampString(input?.query, 200).trim();
         if (!query) return { error: 'query is required' };
         onProgress?.(`Searching: ${query.slice(0, 80)}`);
@@ -231,7 +240,6 @@ export function buildLiveResearchTools(onProgress?: (status: string) => void): F
           };
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
-          console.error('[web_search error]', message);
           return { error: `web_search failed: ${message}` };
         }
       },
@@ -249,6 +257,12 @@ export function buildLiveResearchTools(onProgress?: (status: string) => void): F
         required: ['url'],
       },
       execute: async (input: Record<string, unknown>) => {
+        if (options.offlineMode) {
+          return {
+            offlineMode: true,
+            error: 'OFFLINE_MODE is enabled on this local Dispatch instance. External URL fetching is disabled.',
+          };
+        }
         const url = clampString(input?.url, 1000).trim();
         try {
           const host = new URL(url).hostname;
@@ -265,7 +279,6 @@ export function buildLiveResearchTools(onProgress?: (status: string) => void): F
           };
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
-          console.error('[read_url error]', message);
           return { error: `read_url failed: ${message}` };
         }
       },

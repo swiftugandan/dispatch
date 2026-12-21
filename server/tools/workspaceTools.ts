@@ -1,18 +1,10 @@
 import type { FxTool } from 'libfx/node';
-import {
-  deleteWorkspaceFile,
-  listWorkspaceFiles,
-  readWorkspaceFile,
-  runSandboxCode,
-  runSandboxCommand,
-  writeWorkspaceFile,
-  type SandboxLanguage,
-} from '../workspaceSandbox.ts';
+import type { SandboxSession } from '../infra/sandboxExecutor.ts';
+import type { SandboxLanguage } from '../workspaceSandbox.ts';
 import { clampString } from '../runtime/sse.ts';
 
 export function buildWorkspaceTools(
-  ownerId: string,
-  taskId: string,
+  session: SandboxSession,
   onProgress: (status: string) => void,
   signal?: AbortSignal,
 ): FxTool[] {
@@ -26,9 +18,9 @@ export function buildWorkspaceTools(
         type: 'object',
         properties: {},
       },
-      execute: () => {
+      execute: async () => {
         try {
-          return listWorkspaceFiles(ownerId, taskId);
+          return await session.listFiles();
         } catch (err) {
           return { error: err instanceof Error ? err.message : String(err) };
         }
@@ -41,15 +33,18 @@ export function buildWorkspaceTools(
       inputSchema: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: 'Relative path inside the workspace, e.g. src/app.py or notes.md' },
+          path: {
+            type: 'string',
+            description: 'Relative path inside the workspace, e.g. src/app.ts or notes.md',
+          },
         },
         required: ['path'],
       },
-      execute: (input: Record<string, unknown>) => {
+      execute: async (input: Record<string, unknown>) => {
         const relPath = clampString(input?.path, 240);
         try {
           onProgress(`Reading ${relPath}`);
-          return readWorkspaceFile(ownerId, taskId, relPath);
+          return await session.readFile(relPath);
         } catch (err) {
           return { error: err instanceof Error ? err.message : String(err) };
         }
@@ -58,22 +53,25 @@ export function buildWorkspaceTools(
     {
       name: 'write_file',
       description:
-        'Create or overwrite a file in this task’s isolated compute workspace (max 256 KB per file, 5 MB total). Artifacts appear automatically in the card’s Files tab for the user to inspect and download.',
+        'Create or overwrite a file in this task’s isolated compute workspace (max 256 KB per file, 5 MB total). Artifacts sync to object storage and appear in the card’s Files tab.',
       idempotent: true,
       inputSchema: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: 'Relative path inside workspace, e.g. analysis.py or report.json' },
+          path: {
+            type: 'string',
+            description: 'Relative path inside workspace, e.g. analysis.ts or report.json',
+          },
           content: { type: 'string', description: 'UTF-8 file contents.' },
         },
         required: ['path', 'content'],
       },
-      execute: (input: Record<string, unknown>) => {
+      execute: async (input: Record<string, unknown>) => {
         const relPath = clampString(input?.path, 240);
         const content = typeof input?.content === 'string' ? input.content : String(input?.content ?? '');
         try {
           onProgress(`Writing ${relPath}`);
-          return writeWorkspaceFile(ownerId, taskId, relPath, content);
+          return await session.writeFile(relPath, content);
         } catch (err) {
           return { error: err instanceof Error ? err.message : String(err) };
         }
@@ -90,11 +88,11 @@ export function buildWorkspaceTools(
         },
         required: ['path'],
       },
-      execute: (input: Record<string, unknown>) => {
+      execute: async (input: Record<string, unknown>) => {
         const relPath = clampString(input?.path, 240);
         try {
           onProgress(`Removing ${relPath}`);
-          return deleteWorkspaceFile(ownerId, taskId, relPath);
+          return await session.deleteFile(relPath);
         } catch (err) {
           return { error: err instanceof Error ? err.message : String(err) };
         }
@@ -103,14 +101,14 @@ export function buildWorkspaceTools(
     {
       name: 'run_code',
       description:
-        'Write and execute Python, JavaScript (Node), or TypeScript (Bun) code inside this task’s isolated compute sandbox. Environment secrets are scrubbed and runs are capped at 20s.',
+        'Write and execute JavaScript, TypeScript, or Python code inside this task’s isolated sandbox VM/runtime. Secrets are scrubbed and runs are capped at 20s.',
       idempotent: false,
       inputSchema: {
         type: 'object',
         properties: {
           language: { type: 'string', enum: ['python', 'javascript', 'typescript'] },
           code: { type: 'string', description: 'Complete runnable source code.' },
-          filename: { type: 'string', description: 'Optional relative filename, e.g. analyze.py' },
+          filename: { type: 'string', description: 'Optional relative filename, e.g. analyze.ts' },
           timeoutMs: { type: 'number', description: 'Optional timeout in milliseconds (500–20000).' },
         },
         required: ['language', 'code'],
@@ -124,10 +122,8 @@ export function buildWorkspaceTools(
         const filename = typeof input?.filename === 'string' ? input.filename : undefined;
         const timeoutMs = typeof input?.timeoutMs === 'number' ? input.timeoutMs : undefined;
         try {
-          onProgress(`Running ${rawLang} in sandbox`);
-          return await runSandboxCode(
-            ownerId,
-            taskId,
+          onProgress(`Running ${rawLang} in ${session.runtime} sandbox`);
+          return await session.runCode(
             rawLang as SandboxLanguage,
             code,
             filename,
@@ -142,7 +138,7 @@ export function buildWorkspaceTools(
     {
       name: 'run_command',
       description:
-        'Execute an allowlisted command directly (no shell) inside this task’s isolated workspace. Available: node, python3, bun, gcc, ls, cat, wc, head, tail, grep, find (without -exec), mkdir, cp, mv, rm, echo, pwd, date, uname, diff, sort, uniq, sed, awk, jq, touch, stat, test, basename, dirname, or ./<local_binary>.',
+        'Execute an allowlisted command inside this task’s isolated workspace sandbox.',
       idempotent: false,
       inputSchema: {
         type: 'object',
@@ -151,7 +147,7 @@ export function buildWorkspaceTools(
           args: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Command arguments array (no shell pipes or redirects).',
+            description: 'Command arguments array.',
           },
           timeoutMs: { type: 'number', description: 'Optional timeout in milliseconds (500–20000).' },
         },
@@ -165,7 +161,7 @@ export function buildWorkspaceTools(
         const timeoutMs = typeof input?.timeoutMs === 'number' ? input.timeoutMs : undefined;
         try {
           onProgress(`Running ${command} ${args.slice(0, 2).join(' ')}`.trim());
-          return await runSandboxCommand(ownerId, taskId, command, args, timeoutMs, signal);
+          return await session.runCommand(command, args, timeoutMs, signal);
         } catch (err) {
           return { error: err instanceof Error ? err.message : String(err) };
         }

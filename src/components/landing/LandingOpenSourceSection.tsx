@@ -65,9 +65,9 @@ export function LandingOpenSourceSection({
 
           <div className="lg:col-span-5">
             <p className="text-[15px] leading-[1.6] text-[#4B5563] max-w-[44ch]">
-              Dispatch is fully open source under the permissive MIT License. Audit the server
-              sandbox, MCP OAuth and schema-pinning layer, and Firestore security rules—or fork and
-              self-host the entire board on your own infrastructure.
+              Dispatch is fully open source and runs 100% locally via Docker Compose. Audit the
+              Temporal workflows, unkernel sandbox, MCP OAuth and schema-pinning layer, and
+              PostgreSQL persistence—or deploy the same OCI image to any cloud.
             </p>
 
             <div className="mt-5 flex flex-wrap items-center gap-x-6 gap-y-3">

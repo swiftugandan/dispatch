@@ -30,10 +30,10 @@ export function ComputeSettingsTab({
       <div className="flex items-start justify-between gap-4">
         <div>
           <h3 className="font-display text-[16px] font-semibold text-[#111318]">
-            Compute & runtime limits
+            Compute & 12-factor runtime
           </h3>
           <p className="mt-1 text-[13px] text-[#6B7280]">
-            Live server status fetched using your verified Firebase session token.
+            Live server diagnostics for your local PostgreSQL, Redis, Temporal, MinIO/S3, and sandbox stack.
           </p>
         </div>
         <button
@@ -73,9 +73,9 @@ export function ComputeSettingsTab({
               </div>
             </div>
             <div className="p-4 border-r border-[#E2E5E9]">
-              <div className="text-[11.5px] text-[#6B7280]">Active workers</div>
-              <div className="mt-1 font-mono text-[13px] font-medium text-[#111318] tabular-nums">
-                {runtimeStatus.activeWorkerCount}
+              <div className="text-[11.5px] text-[#6B7280]">Sandbox runtime</div>
+              <div className="mt-1 font-mono text-[13px] font-medium text-[#111318]">
+                {runtimeStatus.sandboxRuntime}
               </div>
             </div>
             <div className="p-4">
@@ -87,9 +87,13 @@ export function ComputeSettingsTab({
           </div>
           <p className="mt-3 text-[12px] text-[#6B7280]">
             Orchestrator:{' '}
-            <span className="font-mono text-[#111318]">libfx {runtimeStatus.libfxBackend}</span> ·
-            API key managed server-side in{' '}
-            <span className="font-medium text-[#111318]">Settings → Secrets</span>.
+            <span className="font-mono text-[#111318]">libfx · {runtimeStatus.libfxBackend}</span> ·
+            LLM provider:{' '}
+            <span className="font-mono text-[#111318]">{runtimeStatus.llmProvider}</span> · Role:{' '}
+            <span className="font-mono text-[#111318]">{runtimeStatus.role}</span> · Offline mode:{' '}
+            <span className="font-mono text-[#111318]">
+              {runtimeStatus.offlineMode ? 'enabled' : 'disabled'}
+            </span>
           </p>
 
           <div className="mt-6 pt-5 border-t border-[#E2E5E9]">
@@ -129,24 +133,13 @@ export function ComputeSettingsTab({
               Allowed sandbox commands
             </h4>
             <p className="text-[12.5px] text-[#6B7280] mb-3">
-              Executed with <span className="font-mono text-[#111318]">shell: false</span> and
-              scrubbed environment variables.
+              Executed inside ephemeral per-task sandboxes synced to S3/MinIO with scrubbed
+              environment variables.
             </p>
             <p className="font-mono text-[12px] leading-relaxed text-[#374151]">
               {runtimeStatus.computeSandbox.allowedCommands.join(' · ')}
             </p>
           </div>
-
-          {runtimeStatus.isAdmin && runtimeStatus.activeWorkerTaskIds.length > 0 && (
-            <div className="mt-6 pt-5 border-t border-[#E2E5E9]">
-              <h4 className="text-[13.5px] font-semibold text-[#111318] mb-2">
-                Running task IDs (admin view)
-              </h4>
-              <p className="font-mono text-[12px] text-[#374151]">
-                {runtimeStatus.activeWorkerTaskIds.join(', ')}
-              </p>
-            </div>
-          )}
         </div>
       ) : null}
     </div>

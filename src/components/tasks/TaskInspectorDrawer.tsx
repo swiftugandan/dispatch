@@ -25,7 +25,6 @@ type InspectorTab = 'overview' | 'deliverable' | 'files' | 'activity';
 export interface TaskInspectorDrawerProps {
   task: StoredTask | null;
   userId: string;
-  getIdToken: () => Promise<string>;
   isRunning: boolean;
   liveStreamText: string;
   activeWorkerId?: WorkerActorId;
@@ -58,7 +57,6 @@ export interface TaskInspectorDrawerProps {
 export function TaskInspectorDrawer({
   task,
   userId,
-  getIdToken,
   isRunning,
   liveStreamText,
   activeWorkerId,
@@ -117,9 +115,8 @@ export function TaskInspectorDrawer({
     setFilesError(null);
     (async () => {
       try {
-        const token = await getIdToken();
         const resp = await fetch(`/api/workspace/${encodeURIComponent(activeTaskId)}/files`, {
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: 'same-origin',
         });
         if (!resp.ok) {
           const data = (await resp.json().catch(() => ({}))) as { error?: string };
@@ -142,7 +139,7 @@ export function TaskInspectorDrawer({
     return () => {
       cancelled = true;
     };
-  }, [activeTaskId, activeTab, filesLogKey, filesRefreshTick, getIdToken]);
+  }, [activeTaskId, activeTab, filesLogKey, filesRefreshTick]);
 
   useEffect(() => {
     if (!task) return;
@@ -388,7 +385,6 @@ export function TaskInspectorDrawer({
               wsMaxBytes={wsMaxBytes}
               loadingFiles={loadingFiles}
               filesError={filesError}
-              getIdToken={getIdToken}
               onRefresh={() => setFilesRefreshTick((n) => n + 1)}
               onFilesError={setFilesError}
               onAskElena={onAskElena}

@@ -11,7 +11,6 @@ interface TaskFilesTabProps {
   wsMaxBytes: number;
   loadingFiles: boolean;
   filesError: string | null;
-  getIdToken: () => Promise<string>;
   onRefresh: () => void;
   onFilesError: (msg: string | null) => void;
   onAskElena: (prompt: string) => void;
@@ -25,7 +24,6 @@ export function TaskFilesTab({
   wsMaxBytes,
   loadingFiles,
   filesError,
-  getIdToken,
   onRefresh,
   onFilesError,
   onAskElena,
@@ -59,10 +57,9 @@ export function TaskFilesTab({
     setLoadingPreview(true);
     onFilesError(null);
     try {
-      const token = await getIdToken();
       const resp = await fetch(
         `/api/workspace/${encodeURIComponent(task.id)}/file?path=${encodeURIComponent(relPath)}`,
-        { headers: { Authorization: `Bearer ${token}` } },
+        { credentials: 'same-origin' },
       );
       if (!resp.ok) {
         const data = (await resp.json().catch(() => ({}))) as { error?: string };
@@ -86,10 +83,9 @@ export function TaskFilesTab({
 
   const handleDownloadWorkspaceFile = async (relPath: string) => {
     try {
-      const token = await getIdToken();
       const resp = await fetch(
         `/api/workspace/${encodeURIComponent(task.id)}/download?path=${encodeURIComponent(relPath)}`,
-        { headers: { Authorization: `Bearer ${token}` } },
+        { credentials: 'same-origin' },
       );
       if (!resp.ok) {
         const data = (await resp.json().catch(() => ({}))) as { error?: string };
@@ -151,8 +147,8 @@ export function TaskFilesTab({
           <FileCode2 className="w-6 h-6 text-[#94A3B8] mx-auto mb-2" />
           <p className="text-[13.5px] font-medium text-[#111318]">No sandbox files yet</p>
           <p className="mt-1 text-[12.5px] text-[#64748B] max-w-sm mx-auto leading-relaxed">
-            Each card has its own isolated compute folder supporting Python, Node, Bun, and GCC. Ask
-            Elena to have a specialist write and run code on this task.
+            Each card runs in an ephemeral sandbox synced to S3/MinIO object storage. Ask Elena to
+            have a specialist write and execute code on this task.
           </p>
           <button
             type="button"

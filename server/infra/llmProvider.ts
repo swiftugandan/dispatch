@@ -1,0 +1,166 @@
+import http from 'http';
+import type { FxFetch } from 'libfx/node';
+import type { ServerConfig } from './config.ts';
+
+export interface ResolvedLlmEngineConfig {
+  provider:
+    | 'google'
+    | {
+        name: string;
+        baseUrl: string;
+        modelDefaults: {
+          contextWindow: number;
+          maxOutputTokens: number;
+          supportsToolUse: boolean;
+        };
+      };
+  model: string;
+  apiKey: string;
+  fetch: FxFetch;
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+let activeLoopbackProxy: {
+  upstreamBase: string;
+  localBaseUrl: string;
+  server: http.Server;
+} | null = null;
+
+/**
+ * libfx/custom-provider.js requires `baseUrl` to be `https://` or `http://` on loopback
+ * (`localhost`, `127.0.0.1`, `[::1]`). When running inside Docker Compose where Ollama /
+ * vLLM / llama.cpp lives on an internal hostname like `http://ollama:11434/v1`, we bind
+ * a tiny loopback HTTP forwarder on `127.0.0.1:0` strictly forwarding to that upstream.
+ */
+async function ensureLoopbackBaseUrl(rawBaseUrl: string): Promise<string> {
+  const cleanBase = rawBaseUrl.replace(/\/+$/, '');
+  const parsed = new URL(cleanBase);
+  if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname))) {
+    return cleanBase;
+  }
+  if (parsed.protocol !== 'http:') {
+    throw new Error('LOCAL_LLM_BASE_URL must use http:// or https://.');
+  }
+
+  if (activeLoopbackProxy && activeLoopbackProxy.upstreamBase === cleanBase) {
+    return activeLoopbackProxy.localBaseUrl;
+  }
+
+  await closeLocalLlmProxy();
+
+  const upstreamOrigin = parsed.origin;
+  const upstreamPathPrefix = parsed.pathname.replace(/\/+$/, '');
+
+  const server = http.createServer((req, res) => {
+    const reqPath = req.url ?? '/';
+    const targetUrl = new URL(`${upstreamOrigin}${reqPath}`);
+    const upstreamReq = http.request(
+      targetUrl,
+      {
+        method: req.method,
+        headers: {
+          ...req.headers,
+          host: parsed.host,
+        },
+      },
+      (upstreamRes) => {
+        res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+        upstreamRes.pipe(res);
+      },
+    );
+    upstreamReq.on('error', (err) => {
+      if (!res.headersSent) {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: `Local LLM upstream unreachable: ${err.message}` }));
+      } else {
+        res.destroy();
+      }
+    });
+    req.pipe(upstreamReq);
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') {
+    server.close();
+    throw new Error('Failed to bind local LLM loopback proxy.');
+  }
+  const localBaseUrl = `http://127.0.0.1:${addr.port}${upstreamPathPrefix}`;
+  activeLoopbackProxy = {
+    upstreamBase: cleanBase,
+    localBaseUrl,
+    server,
+  };
+  return localBaseUrl;
+}
+
+export async function closeLocalLlmProxy(): Promise<void> {
+  if (!activeLoopbackProxy) return;
+  const srv = activeLoopbackProxy.server;
+  activeLoopbackProxy = null;
+  await new Promise<void>((resolve) => srv.close(() => resolve()));
+}
+
+export function createDispatchFetch(): FxFetch {
+  return async (input, init) => {
+    const headers = new Headers(init?.headers);
+    if (!headers.has('User-Agent')) {
+      headers.set('User-Agent', 'dispatch-agent/1.0');
+    }
+    return globalThis.fetch(input, {
+      ...init,
+      headers,
+      redirect: init?.redirect ?? 'manual',
+    });
+  };
+}
+
+export async function resolveLlmEngineConfig(
+  config: ServerConfig,
+  requestedModel?: string | null,
+  role: 'chief' | 'worker' = 'worker',
+): Promise<ResolvedLlmEngineConfig> {
+  const fallbackModel = role === 'chief' ? config.defaultChiefModel : config.defaultWorkerModel;
+  const model =
+    typeof requestedModel === 'string' && requestedModel.trim() && requestedModel !== 'default'
+      ? requestedModel.trim()
+      : fallbackModel;
+
+  if (config.llmProvider === 'gemini') {
+    if (!config.geminiApiKey) {
+      throw new Error(
+        'GEMINI_API_KEY is not configured. Set GEMINI_API_KEY or switch LLM_PROVIDER=local_openai for Ollama/llama.cpp.',
+      );
+    }
+    return {
+      provider: 'google',
+      model,
+      apiKey: config.geminiApiKey,
+      fetch: createDispatchFetch(),
+    };
+  }
+
+  const baseUrl = await ensureLoopbackBaseUrl(config.localLlmBaseUrl);
+  return {
+    provider: {
+      name: 'local_openai',
+      baseUrl,
+      modelDefaults: {
+        contextWindow: 32768,
+        maxOutputTokens: 8192,
+        supportsToolUse: true,
+      },
+    },
+    model,
+    apiKey: config.localLlmApiKey || 'ollama',
+    fetch: createDispatchFetch(),
+  };
+}

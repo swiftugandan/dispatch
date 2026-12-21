@@ -59,11 +59,11 @@ export function McpAuthSection({
         <div>
           <div className="text-[13.5px] font-medium text-[#111318]">Authentication</div>
           <p className="text-[12px] text-[#6B7280] mt-0.5">
-            Credentials are stored strictly server-side (
+            Credentials are stored strictly server-side in PostgreSQL (
             {statusData?.vaultPersistence === 'encrypted_vault'
               ? 'AES-256-GCM encrypted vault'
               : 'session-only server memory'}
-            ) and never saved in Firestore.
+            ) and never exposed to the browser.
           </p>
         </div>
       </div>

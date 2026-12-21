@@ -62,16 +62,28 @@ export interface AdminStatusResponse {
   isAdmin: boolean;
   email?: string;
   model: string;
+  llmProvider: 'local_openai' | 'gemini';
+  authMode: 'local_owner' | 'local_password';
+  offlineMode: boolean;
+  role: 'api' | 'worker' | 'all';
+  sandboxRuntime: 'unkernel' | 'node';
   libfxBackend: string;
   uptimeSeconds: number;
   computeSandbox: {
     enabled: boolean;
+    runtime: 'unkernel' | 'node';
     maxFileWriteBytes: number;
     maxTotalBytes: number;
     maxFiles: number;
     defaultTimeoutMs: number;
     maxTimeoutMs: number;
     allowedCommands: string[];
+  };
+  backingServices: {
+    database: boolean;
+    coordination: boolean;
+    temporal: boolean;
+    objectStorage: boolean;
   };
   activeWorkerCount: number;
   activeWorkerTaskIds: string[];

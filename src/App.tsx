@@ -1,10 +1,11 @@
-import { lazy, Suspense, useMemo, type RefObject } from 'react';
+import { lazy, Suspense, useMemo, useState, type RefObject } from 'react';
 import { LogOut, MessageSquare, PanelRightOpen, Plus, Settings } from 'lucide-react';
 import { ActorStage } from './components/ActorStage';
 import { ChiefDock } from './components/ChiefDock';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { KanbanBoard } from './components/KanbanBoard';
 import { LandingPage } from './components/LandingPage';
+import { LocalAuthModal } from './components/LocalAuthModal';
 import { TaskListView } from './components/TaskListView';
 import { WorkspaceToolbar } from './components/WorkspaceToolbar';
 import {
@@ -217,7 +218,6 @@ function ConnectedTaskInspector({
     <TaskInspectorDrawer
       task={task}
       userId={data.user.uid}
-      getIdToken={data.getIdToken}
       isRunning={Boolean(exec.activeWorkerTaskIds[task.id])}
       liveStreamText={liveTranscripts[task.id] ?? ''}
       activeWorkerId={exec.activeWorkerTaskIds[task.id]}
@@ -262,9 +262,23 @@ function WorkspaceShell() {
     MODEL_CATALOG.find((m) => m.id === effectiveChiefModelId)?.label ?? effectiveChiefModelId;
   const chiefRoleLabel = getEffectiveActorRole('elena', data.agentOverrides);
 
-  const handleSignInClick = async () => {
-    const ok = await data.signInWithGoogle();
-    if (ok) ui.setShowLanding(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+
+  const handleOpenWorkspaceClick = async () => {
+    if (data.user) {
+      ui.setShowLanding(false);
+      return;
+    }
+    if (!data.databaseReady || data.authMode === 'local_password') {
+      setAuthModalOpen(true);
+      return;
+    }
+    const ok = await data.refreshAuth();
+    if (ok) {
+      ui.setShowLanding(false);
+    } else {
+      setAuthModalOpen(true);
+    }
   };
 
   const handleResetThread = () => {
@@ -283,12 +297,37 @@ function WorkspaceShell() {
 
   if (!data.user || ui.showLanding) {
     return (
-      <LandingPage
-        isSignedIn={Boolean(data.user)}
-        signingIn={data.signingIn}
-        authError={data.authError}
-        onSignIn={() => void handleSignInClick()}
-      />
+      <>
+        <LandingPage
+          isSignedIn={Boolean(data.user)}
+          signingIn={data.signingIn}
+          authError={data.authError}
+          onSignIn={() => void handleOpenWorkspaceClick()}
+        />
+        <LocalAuthModal
+          open={authModalOpen}
+          databaseReady={data.databaseReady}
+          hasUsers={data.hasUsers}
+          signingIn={data.signingIn}
+          authError={data.authError}
+          onClose={() => setAuthModalOpen(false)}
+          onLogin={async (email, password) => {
+            const ok = await data.loginLocal(email, password);
+            if (ok) ui.setShowLanding(false);
+            return ok;
+          }}
+          onRegister={async (email, displayName, password) => {
+            const ok = await data.registerLocal(email, displayName, password);
+            if (ok) ui.setShowLanding(false);
+            return ok;
+          }}
+          onRetryConnection={async () => {
+            const ok = await data.refreshAuth();
+            if (ok) ui.setShowLanding(false);
+            return ok;
+          }}
+        />
+      </>
     );
   }
 
@@ -362,15 +401,17 @@ function WorkspaceShell() {
             <Settings className="w-4 h-4" />
           </button>
 
-          <button
-            type="button"
-            onClick={() => void data.signOutUser()}
-            aria-label="Sign out"
-            title="Sign out"
-            className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 text-[#6B7280] hover:text-[#111318] hover:bg-[#F3F4F6] rounded-lg transition-colors shrink-0 cursor-pointer"
-          >
-            <LogOut className="w-4 h-4" />
-          </button>
+          {data.authMode === 'local_password' && (
+            <button
+              type="button"
+              onClick={() => void data.signOutUser()}
+              aria-label="Sign out"
+              title="Sign out"
+              className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 text-[#6B7280] hover:text-[#111318] hover:bg-[#F3F4F6] rounded-lg transition-colors shrink-0 cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </header>
 
@@ -477,7 +518,7 @@ function WorkspaceShell() {
             onClose={() => ui.setSettingsOpen(false)}
             userEmail={data.user.email}
             userId={data.user.uid}
-            userEmailVerified={data.user.emailVerified}
+            userEmailVerified={true}
             displayName={data.profile?.displayName || data.user.displayName || 'Workspace Owner'}
             settings={data.workspaceSettings}
             agentOverrides={data.agentOverrides}
@@ -485,7 +526,6 @@ function WorkspaceShell() {
             taskCount={data.tasks.length}
             doneCount={doneCount}
             messageCount={data.messages.length}
-            getIdToken={data.getIdToken}
             onSaveSettings={data.saveSettings}
             onSaveAgentOverride={data.saveOverride}
             onResetAgentOverride={data.resetOverride}

@@ -1,4 +1,3 @@
-import type { Timestamp } from 'firebase/firestore';
 import type {
   ActorId,
   AgentOverrideDTO,
@@ -8,10 +7,49 @@ import type {
   WorkspaceSettingsDTO,
 } from '../../shared/types';
 
+export interface LocalUser {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: 'owner' | 'member';
+  authMode: 'local_owner' | 'local_password';
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  authMode: 'local_owner' | 'local_password';
+  databaseReady: boolean;
+  hasUsers: boolean;
+  user: LocalUser | null;
+}
+
+/**
+ * Lightweight zero-dependency timestamp wrapper exposing toDate() and toMillis()
+ * so board views, logs, and chat messages stay strongly typed without Firebase SDK.
+ */
+export interface StoredTimestamp {
+  iso: string;
+  toDate: () => Date;
+  toMillis: () => number;
+}
+
+export function toStoredTimestamp(value?: string | Date | null): StoredTimestamp | null {
+  if (!value) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  const ms = date.getTime();
+  if (Number.isNaN(ms)) return null;
+  const iso = date.toISOString();
+  return {
+    iso,
+    toDate: () => new Date(ms),
+    toMillis: () => ms,
+  };
+}
+
 export interface StoredTask extends BoardTaskDTO {
   ownerId: string;
-  createdAt: Timestamp | null;
-  updatedAt: Timestamp | null;
+  createdAt: StoredTimestamp | null;
+  updatedAt: StoredTimestamp | null;
 }
 
 export interface StoredTaskLog {
@@ -22,7 +60,7 @@ export interface StoredTaskLog {
   kind: LogKind;
   title: string;
   detail: string;
-  createdAt: Timestamp | null;
+  createdAt: StoredTimestamp | null;
 }
 
 export interface StoredMessage {
@@ -31,33 +69,33 @@ export interface StoredMessage {
   role: 'human' | 'chief';
   content: string;
   actions: string[];
-  createdAt: Timestamp | null;
+  createdAt: StoredTimestamp | null;
 }
 
 export interface StoredProfile {
   ownerId: string;
   displayName: string;
   seeded: boolean;
-  createdAt: Timestamp | null;
-  updatedAt: Timestamp | null;
+  createdAt: StoredTimestamp | null;
+  updatedAt: StoredTimestamp | null;
 }
 
 export interface StoredSettings extends WorkspaceSettingsDTO {
   ownerId: string;
-  createdAt: Timestamp | null;
-  updatedAt: Timestamp | null;
+  createdAt: StoredTimestamp | null;
+  updatedAt: StoredTimestamp | null;
 }
 
 export interface StoredAgentOverride extends AgentOverrideDTO {
   ownerId: string;
-  createdAt: Timestamp | null;
-  updatedAt: Timestamp | null;
+  createdAt: StoredTimestamp | null;
+  updatedAt: StoredTimestamp | null;
 }
 
 export interface StoredMcpConnector extends McpConnectorDTO {
   ownerId: string;
-  createdAt: Timestamp | null;
-  updatedAt: Timestamp | null;
+  createdAt: StoredTimestamp | null;
+  updatedAt: StoredTimestamp | null;
 }
 
 export function makeId(prefix: string): string {
@@ -75,6 +113,15 @@ export function clamp(text: string, max: number): string {
 export function sanitizeCode(raw: string): string {
   const cleaned = raw.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 16);
   return cleaned || 'D-01';
+}
+
+export function sanitizeMcpSlug(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32);
+  return cleaned || 'connector';
 }
 
 export function clampOrder(val: number): number {

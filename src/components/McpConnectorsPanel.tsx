@@ -25,7 +25,6 @@ import { sanitizeMcpSlug } from '../lib/store';
 
 interface McpConnectorsPanelProps {
   connectors: McpConnectorDTO[];
-  getIdToken: () => Promise<string>;
   onSaveConnector: (connector: McpConnectorDTO) => Promise<void>;
   onToggleConnectorEnabled: (connectorId: string, enabled: boolean) => Promise<void>;
   onDeleteConnector: (connectorId: string) => Promise<void>;
@@ -33,7 +32,6 @@ interface McpConnectorsPanelProps {
 
 export function McpConnectorsPanel({
   connectors,
-  getIdToken,
   onSaveConnector,
   onToggleConnectorEnabled,
   onDeleteConnector,
@@ -72,19 +70,18 @@ export function McpConnectorsPanel({
     setLoadingStatus(true);
     setStatusError(null);
     try {
-      const token = await getIdToken();
       const list = connectors.map((c) => ({ id: c.id, authType: c.authType }));
       if (draft && !list.some((item) => item.id === draft.id)) {
         list.push({ id: draft.id, authType: draft.authType });
       }
-      const res = await fetchMcpStatus(token, list);
+      const res = await fetchMcpStatus(list);
       setStatusData(res);
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : 'Could not fetch connector status.');
     } finally {
       setLoadingStatus(false);
     }
-  }, [connectors, draft, getIdToken]);
+  }, [connectors, draft]);
 
   useEffect(() => {
     void refreshStatus();
@@ -155,14 +152,13 @@ export function McpConnectorsPanel({
     setEditorError(null);
     setEditorNotice(null);
     try {
-      const token = await getIdToken();
       if (draft.authType === 'bearer') {
         if (!bearerInput.trim()) {
           setEditorError('Enter a Bearer token before saving.');
           setAuthBusy(false);
           return;
         }
-        await saveMcpConnectorCredentials(token, {
+        await saveMcpConnectorCredentials({
           connectorId: draft.id,
           authType: 'bearer',
           bearerToken: bearerInput.trim(),
@@ -181,7 +177,7 @@ export function McpConnectorsPanel({
           setAuthBusy(false);
           return;
         }
-        await saveMcpConnectorCredentials(token, {
+        await saveMcpConnectorCredentials({
           connectorId: draft.id,
           authType: 'headers',
           headers: map,
@@ -204,11 +200,10 @@ export function McpConnectorsPanel({
     setEditorError(null);
     setEditorNotice(null);
     try {
-      const token = await getIdToken();
       if (draft.authType === 'oauth') {
-        await disconnectMcpOAuth(token, draft.id);
+        await disconnectMcpOAuth(draft.id);
       } else {
-        await saveMcpConnectorCredentials(token, {
+        await saveMcpConnectorCredentials({
           connectorId: draft.id,
           authType: draft.authType,
           clear: true,
@@ -227,8 +222,7 @@ export function McpConnectorsPanel({
     setDiscovering(true);
     setEditorError(null);
     try {
-      const token = await getIdToken();
-      const result: McpDiscoverResponse = await discoverMcpConnectorTools(token, targetDraft);
+      const result: McpDiscoverResponse = await discoverMcpConnectorTools(targetDraft);
       setLastLatencyMs(result.latencyMs);
       const prevDescByName = new Map(
         targetDraft.discoveredTools.map((t) => [t.name, t.description]),
@@ -309,8 +303,7 @@ export function McpConnectorsPanel({
     setEditorError(null);
     setEditorNotice(null);
     try {
-      const token = await getIdToken();
-      const started = await startMcpOAuth(token, {
+      const started = await startMcpOAuth({
         connectorId: draft.id,
         url: draft.url.trim(),
         oauthClientId: draft.oauthClientId.trim() || undefined,
@@ -333,8 +326,7 @@ export function McpConnectorsPanel({
         authorizeUrl: started.authorizeUrl,
         connectorId: draft.id,
         checkConnectedAfterClose: async () => {
-          const freshToken = await getIdToken();
-          const st = await fetchMcpStatus(freshToken, [{ id: draft.id, authType: 'oauth' }]);
+          const st = await fetchMcpStatus([{ id: draft.id, authType: 'oauth' }]);
           setStatusData(st);
           return st.connectors[draft.id]?.state === 'connected';
         },
@@ -383,8 +375,7 @@ export function McpConnectorsPanel({
     if (!draft) return;
     setSaving(true);
     try {
-      const token = await getIdToken();
-      await disconnectMcpOAuth(token, draft.id).catch(() => {});
+      await disconnectMcpOAuth(draft.id).catch(() => {});
       await onDeleteConnector(draft.id);
       closeEditor();
     } catch (err) {

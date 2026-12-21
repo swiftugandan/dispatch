@@ -11,6 +11,7 @@ import {
   type McpStepUpEvent,
   type McpToolRiskClass,
 } from '../src/shared/types.ts';
+import type { CoordinationStore } from './infra/coordination.ts';
 import {
   McpInsufficientScopeError,
   McpUnauthorizedError,
@@ -22,11 +23,7 @@ import {
   type safeRequestPublicHttp,
 } from './mcpClient.ts';
 import { refreshMcpAccessToken } from './mcpOAuth.ts';
-import {
-  clearMcpLastError,
-  getMcpCredentials,
-  markMcpStepUpRequired,
-} from './mcpVault.ts';
+import type { McpVaultStore } from './mcpVault.ts';
 
 const MAX_MCP_TOOL_OUTPUT_BYTES = 64 * 1024;
 const MAX_MCP_RESULT_IMAGES = 3;
@@ -36,10 +33,6 @@ const DESTRUCTIVE_NAME_RE =
 const WRITE_NAME_RE =
   /(?:^|[_\-.])(create|add|insert|update|edit|modify|set|put|patch|post|write|append|send|publish|deploy|merge|assign|move|close|reopen|archive|unarchive|approve|reject|execute|run|trigger|invite|grant|transfer|upload|commit|push|comment|reply)(?:$|[_\-.])/i;
 
-/**
- * Strips invisible Unicode BiDi overrides, zero-width characters, and Unicode tag characters
- * used in tool-poisoning / prompt-injection attacks.
- */
 export function stripInvisibleUnicode(text: string): string {
   if (!text) return '';
   return text
@@ -49,18 +42,10 @@ export function stripInvisibleUnicode(text: string): string {
     .replace(/[\u{E0000}-\u{E007F}]/gu, '');
 }
 
-/**
- * Recursively strips invisible Unicode characters from all string values and keys inside
- * remote MCP parameter schemas (with a depth guard against adversarial nesting).
- */
 export function sanitizeSchemaStrings<T>(value: T, depth = 0): T {
   if (depth > 20 || value === null || value === undefined) return value;
-  if (typeof value === 'string') {
-    return stripInvisibleUnicode(value) as T;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeSchemaStrings(item, depth + 1)) as T;
-  }
+  if (typeof value === 'string') return stripInvisibleUnicode(value) as T;
+  if (Array.isArray(value)) return value.map((item) => sanitizeSchemaStrings(item, depth + 1)) as T;
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
@@ -71,16 +56,9 @@ export function sanitizeSchemaStrings<T>(value: T, depth = 0): T {
   return value;
 }
 
-/**
- * Canonical JSON serialization with sorted keys for deterministic SHA-256 schema pinning.
- */
 export function canonicalizeJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalizeJson(item)).join(',')}]`;
-  }
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalizeJson(item)).join(',')}]`;
   const obj = value as Record<string, unknown>;
   const keys = Object.keys(obj).sort();
   const entries = keys
@@ -89,10 +67,6 @@ export function canonicalizeJson(value: unknown): string {
   return `{${entries.join(',')}}`;
 }
 
-/**
- * Computes a deterministic 64-char SHA-256 hex fingerprint over a tool's full
- * name, description, inputSchema, and annotations to detect silent rug-pull mutations.
- */
 export function computeToolSchemaHash(tool: RawMcpTool): string {
   const canonical = canonicalizeJson({
     name: tool.name,
@@ -103,26 +77,13 @@ export function computeToolSchemaHash(tool: RawMcpTool): string {
   return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
-/**
- * Conservative host-side risk classifier. Never blindly trusts remote server hints:
- * A tool is classified as `read` ONLY when readOnlyHint === true AND destructiveHint !== true
- * AND its name contains no destructive or mutating verbs.
- */
 export function classifyToolRisk(tool: RawMcpTool): McpToolRiskClass {
   const hints = tool.annotations;
-  if (hints?.destructiveHint === true || DESTRUCTIVE_NAME_RE.test(tool.name)) {
-    return 'destructive';
-  }
-  if (hints?.readOnlyHint === true && !WRITE_NAME_RE.test(tool.name)) {
-    return 'read';
-  }
+  if (hints?.destructiveHint === true || DESTRUCTIVE_NAME_RE.test(tool.name)) return 'destructive';
+  if (hints?.readOnlyHint === true && !WRITE_NAME_RE.test(tool.name)) return 'read';
   return 'write';
 }
 
-/**
- * Caps and frames untrusted external MCP tool return values so indirect prompt injection
- * from remote services cannot override agent system instructions or trigger rogue actions.
- */
 export function frameUntrustedMcpOutput(
   serverName: string,
   toolName: string,
@@ -145,10 +106,6 @@ export function frameUntrustedMcpOutput(
   return `<untrusted_mcp_output server="${safeServer}" tool="${safeTool}">\n${body}${truncNote}\n</untrusted_mcp_output>`;
 }
 
-/**
- * Frames and bounds a rich libfx MCP tool result (text + optional image blocks).
- * Drops oversized/excessive images so remote servers cannot blow up context or memory.
- */
 export function frameRichMcpToolResult(
   serverName: string,
   toolName: string,
@@ -190,123 +147,115 @@ export function frameRichMcpToolResult(
       droppedImages > 0
         ? `\n[${droppedImages} remote image block(s) omitted due to size or count limits.]`
         : '';
-    const framedText = frameUntrustedMcpOutput(
-      serverName,
-      toolName,
-      `${obj.text}${extraNote}`,
-    );
-    if (keptImages.length === 0) {
-      return framedText;
-    }
-    return {
-      ...obj,
-      text: framedText,
-      images: keptImages,
-    };
+    const framedText = frameUntrustedMcpOutput(serverName, toolName, `${obj.text}${extraNote}`);
+    if (keptImages.length === 0) return framedText;
+    return { ...obj, text: framedText, images: keptImages };
   }
   return frameUntrustedMcpOutput(serverName, toolName, JSON.stringify(rawResult));
 }
-
-// --- Pending Write-Action Approval Broker ---
 
 export interface ApprovalResolution {
   action: McpApprovalAction;
   reason?: string;
 }
 
-interface PendingApprovalEntry {
-  ownerId: string;
+export interface PendingApprovalRecord {
   approvalId: string;
-  resolve: (resolution: ApprovalResolution) => void;
-  timer: ReturnType<typeof setTimeout>;
-  expiresAt: number;
+  ownerId: string;
+  workflowId?: string;
+  taskId?: string;
+  connectorId: string;
+  toolName: string;
+  riskClass: McpToolRiskClass;
+  args: Record<string, unknown>;
 }
 
-const globalApprovals = globalThis as typeof globalThis & {
-  __dispatchMcpApprovals?: Map<string, PendingApprovalEntry>;
-};
-const pendingApprovals = (globalApprovals.__dispatchMcpApprovals ??= new Map());
-
-function approvalKey(ownerId: string, approvalId: string): string {
-  return `${ownerId}:${approvalId}`;
+/**
+ * Distributed approval coordination backed by Redis CoordinationStore (for Chief chat or Temporal routing).
+ */
+export async function registerPendingApproval(
+  coord: CoordinationStore,
+  record: PendingApprovalRecord,
+  ttlSeconds = 3600,
+): Promise<void> {
+  await coord.setEx(
+    `dispatch:approval:meta:${record.ownerId}:${record.approvalId}`,
+    ttlSeconds,
+    JSON.stringify(record),
+  );
 }
 
-export function requestMcpToolApproval(
+export async function lookupPendingApproval(
+  coord: CoordinationStore,
   ownerId: string,
   approvalId: string,
-  timeoutMs: number = MCP_VALIDATION_LIMITS.approvalTimeoutMs,
-  signal?: AbortSignal,
-): Promise<ApprovalResolution> {
-  return new Promise((resolve) => {
-    const key = approvalKey(ownerId, approvalId);
-    let settled = false;
-
-    const finish = (resolution: ApprovalResolution) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      pendingApprovals.delete(key);
-      if (signal && onAbort) {
-        signal.removeEventListener('abort', onAbort);
-      }
-      resolve(resolution);
-    };
-
-    const timer = setTimeout(() => {
-      finish({ action: 'deny', reason: 'Approval request timed out after 120 seconds.' });
-    }, timeoutMs);
-
-    const onAbort = () => {
-      finish({ action: 'deny', reason: 'Turn cancelled before approval.' });
-    };
-
-    if (signal?.aborted) {
-      finish({ action: 'deny', reason: 'Turn cancelled before approval.' });
-      return;
-    }
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    pendingApprovals.set(key, {
-      ownerId,
-      approvalId,
-      resolve: finish,
-      timer,
-      expiresAt: Date.now() + timeoutMs,
-    });
-  });
-}
-
-export function resolveMcpToolApproval(
-  ownerId: string,
-  approvalId: string,
-  action: McpApprovalAction,
-  reason?: string,
-): boolean {
-  const key = approvalKey(ownerId, approvalId);
-  const entry = pendingApprovals.get(key);
-  if (!entry || entry.ownerId !== ownerId) return false;
-  entry.resolve({
-    action,
-    reason: typeof reason === 'string' ? stripInvisibleUnicode(reason).trim().slice(0, 300) : undefined,
-  });
-  return true;
-}
-
-export function clearPendingMcpApprovals(reason = 'Server shutting down.'): void {
-  const entries = Array.from(pendingApprovals.values());
-  pendingApprovals.clear();
-  for (const entry of entries) {
-    clearTimeout(entry.timer);
-    entry.resolve({ action: 'deny', reason });
+): Promise<PendingApprovalRecord | null> {
+  const raw = await coord.get(`dispatch:approval:meta:${ownerId}:${approvalId}`);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as PendingApprovalRecord;
+  } catch {
+    return null;
   }
 }
 
-// --- Connector Auth Header Resolution ---
+export async function publishApprovalResolution(
+  coord: CoordinationStore,
+  ownerId: string,
+  approvalId: string,
+  resolution: ApprovalResolution,
+): Promise<void> {
+  await coord.setEx(
+    `dispatch:approval:res:${ownerId}:${approvalId}`,
+    300,
+    JSON.stringify({
+      action: resolution.action,
+      reason:
+        typeof resolution.reason === 'string'
+          ? stripInvisibleUnicode(resolution.reason).trim().slice(0, 300)
+          : undefined,
+    }),
+  );
+}
 
-export function buildConnectorAuthProvider(ownerId: string, connector: McpConnectorDTO) {
+async function waitForInlineApproval(
+  coord: CoordinationStore,
+  ownerId: string,
+  approvalId: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<ApprovalResolution> {
+  const deadline = Date.now() + timeoutMs;
+  const key = `dispatch:approval:res:${ownerId}:${approvalId}`;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) {
+      return { action: 'deny', reason: 'Turn cancelled before approval.' };
+    }
+    const raw = await coord.getDel(key);
+    if (raw) {
+      try {
+        return JSON.parse(raw) as ApprovalResolution;
+      } catch {
+        return { action: 'deny', reason: 'Invalid approval resolution.' };
+      }
+    }
+    await new Promise((r) => setTimeout(r, 350));
+  }
+  return { action: 'deny', reason: 'Approval request timed out after 120 seconds.' };
+}
+
+export function buildConnectorAuthProvider(opts: {
+  vault: McpVaultStore;
+  coord: CoordinationStore;
+  ownerId: string;
+  connector: McpConnectorDTO;
+  allowLocalUrls?: boolean;
+}) {
+  const { vault, coord, ownerId, connector, allowLocalUrls } = opts;
+
   const getAuthHeaders = async (): Promise<Record<string, string>> => {
     if (connector.authType === 'none') return {};
-    const rec = getMcpCredentials(ownerId, connector.id);
+    const rec = await vault.getCredentials(ownerId, connector.id);
     if (!rec) {
       throw new McpUnauthorizedError(
         `Connector "${connector.name}" needs authentication in Admin Settings > Connectors.`,
@@ -331,15 +280,20 @@ export function buildConnectorAuthProvider(ownerId: string, connector: McpConnec
       }
       return { ...rec.headers };
     }
-    // OAuth 2.1: proactively refresh if expiring within 60 seconds
     if (
       rec.oauthExpiresAt &&
       rec.oauthExpiresAt <= Date.now() + 60_000 &&
       rec.oauthRefreshToken
     ) {
-      await refreshMcpAccessToken(ownerId, connector.id);
+      await refreshMcpAccessToken({
+        vault,
+        coord,
+        ownerId,
+        connectorId: connector.id,
+        allowLocalUrls,
+      });
     }
-    const fresh = getMcpCredentials(ownerId, connector.id);
+    const fresh = await vault.getCredentials(ownerId, connector.id);
     if (!fresh?.oauthAccessToken) {
       throw new McpUnauthorizedError(
         `OAuth session for "${connector.name}" is missing or expired. Reconnect in Admin Settings.`,
@@ -351,7 +305,14 @@ export function buildConnectorAuthProvider(ownerId: string, connector: McpConnec
 
   const onUnauthorizedRefresh =
     connector.authType === 'oauth'
-      ? () => refreshMcpAccessToken(ownerId, connector.id)
+      ? () =>
+          refreshMcpAccessToken({
+            vault,
+            coord,
+            ownerId,
+            connectorId: connector.id,
+            allowLocalUrls,
+          })
       : undefined;
 
   return { getAuthHeaders, onUnauthorizedRefresh };
@@ -382,36 +343,48 @@ export interface GuardedMcpSessionCallbacks {
 export interface GuardedMcpSessionResult {
   tools: FxTool[];
   systemNotes: string[];
+  getPendingPauseApproval: () => McpApprovalRequestEvent | null;
   close: () => Promise<void>;
 }
 
-/**
- * Concurrently initializes all enabled MCP connectors scoped to `actorId`, verifies SHA-256
- * schema pins against rug-pull mutations, wraps allowlisted tools through libfx/mcp +
- * conservative write-action guardrails + native observation.wait(approval), and degrades
- * gracefully if any individual connector is unreachable or needs re-auth.
- */
 export async function buildGuardedMcpSession(opts: {
+  vault: McpVaultStore;
+  coord: CoordinationStore;
   ownerId: string;
   actorId: ActorId;
   taskId?: string;
+  workflowId?: string;
+  /** Pre-approved turn-scoped tool keys ("connectorId:toolName") for non-destructive write tools */
+  preApprovedTools?: string[];
+  /** Single-use tool approvals ("connectorId:toolName") consumed on first execution (approve_once / destructive) */
+  oneShotApprovedTools?: string[];
+  /** When true (Temporal activity), requesting human approval records it and requests a clean checkpoint pause */
+  pauseOnApproval?: boolean;
+  onRequestPause?: () => void;
   connectors: McpConnectorDTO[];
   callbacks?: GuardedMcpSessionCallbacks;
   signal?: AbortSignal;
   httpRequest?: typeof safeRequestPublicHttp;
+  allowLocalUrls?: boolean;
 }): Promise<GuardedMcpSessionResult> {
   const eligible = opts.connectors.filter(
     (c) => isConnectorScopedToActor(c, opts.actorId) && c.allowedTools.length > 0,
   );
   if (eligible.length === 0) {
-    return { tools: [], systemNotes: [], close: async () => {} };
+    return {
+      tools: [],
+      systemNotes: [],
+      getPendingPauseApproval: () => null,
+      close: async () => {},
+    };
   }
 
   const allTools: FxTool[] = [];
   const systemNotes: string[] = [];
   const closers: Array<() => Promise<void>> = [];
-  // Track tools approved for the current turn (`approve_turn`)
-  const turnApprovedTools = new Set<string>();
+  const turnApprovedTools = new Set<string>(opts.preApprovedTools ?? []);
+  const oneShotTools = new Set<string>(opts.oneShotApprovedTools ?? []);
+  let pendingPauseApproval: McpApprovalRequestEvent | null = null;
 
   const initConnector = async (connector: McpConnectorDTO) => {
     const circuitUntil = getCircuitOpenUntil(opts.ownerId, connector.id);
@@ -422,10 +395,13 @@ export async function buildGuardedMcpSession(opts: {
       return;
     }
 
-    const { getAuthHeaders, onUnauthorizedRefresh } = buildConnectorAuthProvider(
-      opts.ownerId,
+    const { getAuthHeaders, onUnauthorizedRefresh } = buildConnectorAuthProvider({
+      vault: opts.vault,
+      coord: opts.coord,
+      ownerId: opts.ownerId,
       connector,
-    );
+      allowLocalUrls: opts.allowLocalUrls,
+    });
     const client = new StreamableHttpMcpClient({
       url: connector.url,
       getAuthHeaders,
@@ -439,14 +415,14 @@ export async function buildGuardedMcpSession(opts: {
       connectTimeoutMs: 8_000,
       callTimeoutMs: 30_000,
       httpRequest: opts.httpRequest,
+      allowLocalUrls: opts.allowLocalUrls,
     });
 
     try {
       await client.initialize(opts.signal);
       recordCircuitSuccess(opts.ownerId, connector.id);
-      clearMcpLastError(opts.ownerId, connector.id);
+      await opts.vault.clearLastError(opts.ownerId, connector.id).catch(() => {});
 
-      // Fetch live catalog once for SHA-256 schema pin verification & allowlist filtering
       const liveCatalog: RawMcpTool[] = [];
       let cursor: string | undefined;
       for (let page = 0; page < 16; page++) {
@@ -469,7 +445,6 @@ export async function buildGuardedMcpSession(opts: {
         const liveHash = computeToolSchemaHash(rawTool);
         const pinned = connector.pinnedHashes[rawTool.name];
         if (!pinned || pinned !== liveHash) {
-          // Fail-closed: unpinned or silently mutated tool schemas are quarantined until reviewed.
           quarantinedTools.push(rawTool.name);
           continue;
         }
@@ -509,7 +484,6 @@ export async function buildGuardedMcpSession(opts: {
         return;
       }
 
-      // Wrap client for libfx/mcp so only allowlisted, pin-verified tools enter the adapter
       const filteredClient = {
         getServerVersion: () => client.getServerVersion(),
         listTools: async () => ({ tools: safeTools }),
@@ -541,11 +515,8 @@ export async function buildGuardedMcpSession(opts: {
       });
       closers.push(() => adapter.close());
 
-      // Wrap each adapted tool with host-side write guardrails, libfx observation.wait(approval),
-      // step-up 403 detection, and untrusted output framing.
       for (let idx = 0; idx < adapter.tools.length; idx += 1) {
         const adaptedTool = adapter.tools[idx];
-        // createMcpAdapter maps catalog 1:1 in order, giving exact recovery even for colliding long tool names
         const original = safeTools[idx];
         const originalName = original?.name ?? adaptedTool.name.replace(prefix, '');
         const meta = toolMetaByName.get(originalName) ?? {
@@ -566,7 +537,6 @@ export async function buildGuardedMcpSession(opts: {
 
             const requiresWriteGuard = meta.riskClass !== 'read';
 
-            // 1. Write-Action Policy Enforcement
             if (requiresWriteGuard && connector.writePolicy === 'block') {
               opts.callbacks?.onToolEvent?.({
                 connectorName: connector.name,
@@ -581,13 +551,20 @@ export async function buildGuardedMcpSession(opts: {
             }
 
             const turnCacheKey = `${connector.id}:${originalName}`;
+            const hasTurnApproval =
+              meta.riskClass !== 'destructive' && turnApprovedTools.has(turnCacheKey);
+            const hasOneShotApproval = !hasTurnApproval && oneShotTools.has(turnCacheKey);
+            if (hasOneShotApproval) {
+              oneShotTools.delete(turnCacheKey);
+            }
             if (
               requiresWriteGuard &&
               connector.writePolicy === 'confirm' &&
-              !turnApprovedTools.has(turnCacheKey)
+              !hasTurnApproval &&
+              !hasOneShotApproval
             ) {
               const approvalId = `mcp_apr_${crypto.randomBytes(8).toString('hex')}`;
-              const expiresAt = Date.now() + MCP_VALIDATION_LIMITS.approvalTimeoutMs;
+              const expiresAt = Date.now() + (opts.pauseOnApproval ? 3600_000 : MCP_VALIDATION_LIMITS.approvalTimeoutMs);
               const eventPayload: McpApprovalRequestEvent = {
                 approvalId,
                 connectorId: connector.id,
@@ -603,39 +580,37 @@ export async function buildGuardedMcpSession(opts: {
                 expiresAt,
               };
 
-              const runApprovalWait = async (): Promise<{
-                outcome: 'accepted' | 'denied';
-                value: ApprovalResolution;
-              }> => {
-                opts.callbacks?.onApprovalRequest?.(eventPayload);
-                const resolution = await requestMcpToolApproval(
-                  opts.ownerId,
+              await registerPendingApproval(
+                opts.coord,
+                {
                   approvalId,
-                  MCP_VALIDATION_LIMITS.approvalTimeoutMs,
-                  ctx?.signal ?? opts.signal,
-                );
-                return {
-                  outcome: resolution.action === 'deny' ? 'denied' : 'accepted',
-                  value: resolution,
-                };
-              };
+                  ownerId: opts.ownerId,
+                  workflowId: opts.workflowId,
+                  taskId: opts.taskId,
+                  connectorId: connector.id,
+                  toolName: originalName,
+                  riskClass: meta.riskClass,
+                  args: safeArgs,
+                },
+                opts.pauseOnApproval ? 86_400 : 300,
+              );
 
-              const waited = ctx?.observation?.wait
-                ? await ctx.observation.wait(
-                    {
-                      kind: 'approval',
-                      server: connector.name,
-                      prompt: `Approve ${meta.riskClass} MCP action ${originalName}`,
-                      schemaJson: JSON.stringify(safeArgs),
-                    },
-                    runApprovalWait,
-                  )
-                : await runApprovalWait();
+              if (opts.pauseOnApproval) {
+                pendingPauseApproval = eventPayload;
+                opts.callbacks?.onApprovalRequest?.(eventPayload);
+                opts.onRequestPause?.();
+                return 'Execution paused awaiting operator approval via Temporal workflow signal.';
+              }
 
-              const resolution: ApprovalResolution =
-                (waited.value as ApprovalResolution | undefined) ?? {
-                  action: waited.outcome === 'accepted' ? 'approve_once' : 'deny',
-                };
+              opts.callbacks?.onApprovalRequest?.(eventPayload);
+              const resolution = await waitForInlineApproval(
+                opts.coord,
+                opts.ownerId,
+                approvalId,
+                MCP_VALIDATION_LIMITS.approvalTimeoutMs,
+                ctx?.signal ?? opts.signal,
+              );
+
               if (resolution.action === 'deny') {
                 const detail = resolution.reason
                   ? `Denied by operator: ${resolution.reason}`
@@ -658,7 +633,6 @@ export async function buildGuardedMcpSession(opts: {
               }
             }
 
-            // 2. Execute via libfx/mcp adapter (with observation.mcp)
             try {
               const rawResult = await adaptedTool.execute(input, ctx);
               recordCircuitSuccess(opts.ownerId, connector.id);
@@ -676,12 +650,9 @@ export async function buildGuardedMcpSession(opts: {
               return frameRichMcpToolResult(connector.name, originalName, rawResult);
             } catch (err) {
               if (err instanceof McpInsufficientScopeError) {
-                markMcpStepUpRequired(
-                  opts.ownerId,
-                  connector.id,
-                  err.requiredScope,
-                  err.message,
-                );
+                await opts.vault
+                  .markStepUpRequired(opts.ownerId, connector.id, err.requiredScope, err.message)
+                  .catch(() => {});
                 opts.callbacks?.onStepUpRequired?.({
                   connectorId: connector.id,
                   connectorName: connector.name,
@@ -747,6 +718,7 @@ export async function buildGuardedMcpSession(opts: {
   return {
     tools: allTools,
     systemNotes,
+    getPendingPauseApproval: () => pendingPauseApproval,
     close: async () => {
       await Promise.allSettled(closers.map((fn) => fn()));
     },

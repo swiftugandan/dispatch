@@ -1,13 +1,11 @@
-import type { User } from 'firebase/auth';
 import { streamSsePost } from '../sse';
 import {
   appendTaskLog,
   createTaskDoc,
-  loadChunkedCheckpoint,
   moveTaskColumn,
   saveChiefMessage,
-  saveChunkedCheckpoint,
   updateTaskAssignment,
+  type LocalUser,
   type StoredTask,
 } from '../store';
 import { formatToolActionLabel, toBoardTaskDTO } from '../workspaceHelpers';
@@ -21,7 +19,6 @@ import {
   type McpConnectorDTO,
   type McpDriftEvent,
   type McpStepUpEvent,
-  type ModelId,
   type WorkerActorId,
   type WorkerReportDTO,
   type WorkspaceSettingsDTO,
@@ -33,7 +30,7 @@ export type ChiefTurnInput =
 
 export interface RunChiefExecutionParams {
   uid: string;
-  user: User;
+  user: LocalUser;
   turnInput: ChiefTurnInput;
   handoffReceipts: string[];
   signal: AbortSignal;
@@ -50,6 +47,7 @@ export interface RunChiefExecutionParams {
   setChiefError: (err: string | null) => void;
   setLastFailedChiefText: (text: string | null) => void;
   bumpTaskLogRefresh: (taskId: string) => void;
+  refreshBoard: () => Promise<void>;
   dispatchWorkerAgent: (task: BoardTaskDTO, actorId: WorkerActorId) => Promise<void>;
   enqueueApproval: (approval: McpApprovalRequestEvent) => void;
   enqueueStepUp: (stepUp: McpStepUpEvent) => void;
@@ -59,7 +57,6 @@ export interface RunChiefExecutionParams {
 export async function runChiefExecution(params: RunChiefExecutionParams): Promise<void> {
   const {
     uid,
-    user,
     turnInput,
     handoffReceipts,
     signal,
@@ -76,6 +73,7 @@ export async function runChiefExecution(params: RunChiefExecutionParams): Promis
     setChiefError,
     setLastFailedChiefText,
     bumpTaskLogRefresh,
+    refreshBoard,
     dispatchWorkerAgent,
     enqueueApproval,
     enqueueStepUp,
@@ -94,20 +92,11 @@ export async function runChiefExecution(params: RunChiefExecutionParams): Promis
   try {
     if (!isAutoReport) {
       await saveChiefMessage(uid, { role: 'human', content: trimmedHuman });
+      await refreshBoard();
     }
 
     const settings = getSettings();
     const agentOverrides = getAgentOverrides();
-    const chiefModelOverride = agentOverrides.elena?.model;
-    const effectiveChiefModel: ModelId =
-      chiefModelOverride && chiefModelOverride !== 'default'
-        ? chiefModelOverride
-        : settings.chiefModel;
-
-    const [chiefCheckpoint, idToken] = await Promise.all([
-      loadChunkedCheckpoint(uid, 'chief', effectiveChiefModel).catch(() => null),
-      user.getIdToken(),
-    ]);
 
     const currentSnapshot = getTasks().map(toBoardTaskDTO);
     const turnTasksById = new Map<string, BoardTaskDTO>();
@@ -139,7 +128,6 @@ export async function runChiefExecution(params: RunChiefExecutionParams): Promis
             kind: 'worker_report',
             reports: turnInput.reports,
             tasks: currentSnapshot,
-            checkpoint: chiefCheckpoint,
             lastBoardHash: getLastBoardHash(),
             lastDateKey: getLastDateKey(),
             settings,
@@ -150,7 +138,6 @@ export async function runChiefExecution(params: RunChiefExecutionParams): Promis
             kind: 'human',
             message: trimmedHuman,
             tasks: currentSnapshot,
-            checkpoint: chiefCheckpoint,
             lastBoardHash: getLastBoardHash(),
             lastDateKey: getLastDateKey(),
             settings,
@@ -217,23 +204,9 @@ export async function runChiefExecution(params: RunChiefExecutionParams): Promis
         } else if (type === 'done') {
           if (typeof event.boardHash === 'string') setLastBoardHash(event.boardHash);
           if (typeof event.dateKey === 'string') setLastDateKey(event.dateKey);
-          if (
-            typeof event.checkpoint === 'string' &&
-            typeof event.checkpointBytes === 'number' &&
-            event.checkpointBytes > 0
-          ) {
-            await saveChunkedCheckpoint(
-              uid,
-              'chief',
-              event.checkpoint,
-              event.checkpointBytes,
-              String(event.model ?? 'gemini-helium'),
-            ).catch((e) => console.warn('Chief checkpoint save failed:', e));
-          }
         }
       },
       signal,
-      { Authorization: `Bearer ${idToken}` },
     );
 
     if (hadError) {
@@ -286,6 +259,8 @@ export async function runChiefExecution(params: RunChiefExecutionParams): Promis
       });
     }
 
+    await refreshBoard();
+
     for (const item of toDispatch) {
       void dispatchWorkerAgent(item.task, item.actorId);
     }
@@ -299,6 +274,7 @@ export async function runChiefExecution(params: RunChiefExecutionParams): Promis
             : `Stopped after: ${actionSummaries.join('; ')}.`,
           actions: actionSummaries.slice(0, 16),
         }).catch(() => {});
+        await refreshBoard();
       }
       setChiefError('Stopped response from Elena.');
     } else {
@@ -316,6 +292,7 @@ export async function runChiefExecution(params: RunChiefExecutionParams): Promis
           content: `${fallbackBody}\n\n*(Automatic review paused: ${errText})*`,
           actions: actionSummaries.slice(0, 16),
         }).catch(() => {});
+        await refreshBoard();
       } else {
         setLastFailedChiefText(trimmedHuman);
       }

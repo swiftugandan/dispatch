@@ -1,21 +1,19 @@
 import crypto from 'crypto';
 import type { McpOAuthRegistrationMode } from '../src/shared/types.ts';
+import type { CoordinationStore } from './infra/coordination.ts';
 import {
   parseWwwAuthenticateHeader,
   safeRequestPublicHttp,
 } from './mcpClient.ts';
-import {
-  getMcpCredentials,
-  saveMcpCredentials,
-} from './mcpVault.ts';
+import type { McpVaultStore } from './mcpVault.ts';
 import { assertSafePublicUrlSync } from './urlSafety.ts';
 
 export const MCP_OAUTH_STATE_COOKIE = 'mcp_oauth_state_nonce';
 export const MCP_OAUTH_CALLBACK_PATH = '/auth/mcp/callback';
 export const MCP_CIMD_PATH = '/oauth/mcp-client-metadata.json';
 
-const STATE_TTL_MS = 10 * 60 * 1000;
-const MAX_PENDING_STATES = 500;
+const STATE_TTL_SECONDS = 10 * 60;
+const REFRESH_LOCK_TTL_MS = 15_000;
 
 export interface PendingMcpOAuthState {
   ownerId: string;
@@ -32,49 +30,39 @@ export interface PendingMcpOAuthState {
   expiresAt: number;
 }
 
-const globalOAuth = globalThis as typeof globalThis & {
-  __dispatchMcpOAuthStates?: Map<string, PendingMcpOAuthState>;
-  __dispatchMcpRefreshLocks?: Map<string, Promise<boolean>>;
-};
-
-const pendingStates = (globalOAuth.__dispatchMcpOAuthStates ??= new Map());
-const refreshLocks = (globalOAuth.__dispatchMcpRefreshLocks ??= new Map());
-
-export function clearPendingMcpOAuthStates(): void {
-  pendingStates.clear();
-  refreshLocks.clear();
-}
-
-export function getAppUrl(): string {
-  const raw = process.env['APP_URL'] || 'http://localhost:3000';
+export function getAppUrl(override?: string): string {
+  const raw = override || process.env['APP_URL'] || `http://localhost:${process.env['PORT'] || '3000'}`;
   return raw.replace(/\/+$/, '');
 }
 
-export function getExpectedOrigin(): string {
-  return new URL(getAppUrl()).origin;
+export function getExpectedOrigin(appUrlOverride?: string): string {
+  return new URL(getAppUrl(appUrlOverride)).origin;
 }
 
-export function isAllowedRequestOrigin(originHeader: string | undefined): boolean {
+export function isAllowedRequestOrigin(
+  originHeader: string | undefined,
+  appUrlOverride?: string,
+): boolean {
   if (!originHeader) return false;
-  return originHeader === getExpectedOrigin();
+  return originHeader === getExpectedOrigin(appUrlOverride);
 }
 
-export function getMcpCallbackUrl(): string {
-  return `${getAppUrl()}${MCP_OAUTH_CALLBACK_PATH}`;
+export function getMcpCallbackUrl(appUrlOverride?: string): string {
+  return `${getAppUrl(appUrlOverride)}${MCP_OAUTH_CALLBACK_PATH}`;
 }
 
-export function getMcpClientMetadataUrl(): string {
-  return `${getAppUrl()}${MCP_CIMD_PATH}`;
+export function getMcpClientMetadataUrl(appUrlOverride?: string): string {
+  return `${getAppUrl(appUrlOverride)}${MCP_CIMD_PATH}`;
 }
 
-export function buildClientMetadataDocument() {
-  const appUrl = getAppUrl();
-  const clientId = getMcpClientMetadataUrl();
+export function buildClientMetadataDocument(appUrlOverride?: string) {
+  const appUrl = getAppUrl(appUrlOverride);
+  const clientId = getMcpClientMetadataUrl(appUrlOverride);
   return {
     client_id: clientId,
     client_name: 'Dispatch',
     client_uri: appUrl,
-    redirect_uris: [getMcpCallbackUrl()],
+    redirect_uris: [getMcpCallbackUrl(appUrlOverride)],
     grant_types: ['authorization_code', 'refresh_token'],
     response_types: ['code'],
     token_endpoint_auth_method: 'none',
@@ -98,37 +86,40 @@ export function createPkcePair(): { codeVerifier: string; codeChallenge: string 
   return { codeVerifier, codeChallenge };
 }
 
-export function createPendingOAuthState(
+function oauthStateKey(state: string): string {
+  return `dispatch:oauth:state:${state}`;
+}
+
+export async function createPendingOAuthState(
+  coord: CoordinationStore,
   entry: Omit<PendingMcpOAuthState, 'nonceHash' | 'expiresAt'>,
-): { state: string; nonce: string } {
-  const now = Date.now();
-  for (const [k, v] of pendingStates.entries()) {
-    if (v.expiresAt <= now) pendingStates.delete(k);
-  }
-  while (pendingStates.size >= MAX_PENDING_STATES) {
-    const oldest = pendingStates.keys().next().value;
-    if (!oldest) break;
-    pendingStates.delete(oldest);
-  }
+): Promise<{ state: string; nonce: string }> {
   const state = crypto.randomBytes(32).toString('hex');
   const nonce = crypto.randomBytes(32).toString('hex');
-  pendingStates.set(state, {
+  const record: PendingMcpOAuthState = {
     ...entry,
     nonceHash: sha256Hex(nonce),
-    expiresAt: now + STATE_TTL_MS,
-  });
+    expiresAt: Date.now() + STATE_TTL_SECONDS * 1000,
+  };
+  await coord.setEx(oauthStateKey(state), STATE_TTL_SECONDS, JSON.stringify(record));
   return { state, nonce };
 }
 
-export function consumePendingOAuthState(
+export async function consumePendingOAuthState(
+  coord: CoordinationStore,
   incomingState: string | undefined,
   cookieNonce: string | undefined,
-): PendingMcpOAuthState | null {
+): Promise<PendingMcpOAuthState | null> {
   if (!incomingState || !cookieNonce) return null;
-  const entry = pendingStates.get(incomingState);
-  if (!entry) return null;
-  pendingStates.delete(incomingState); // Single-use
-  if (entry.expiresAt <= Date.now()) return null;
+  const raw = await coord.getDel(oauthStateKey(incomingState));
+  if (!raw) return null;
+  let entry: PendingMcpOAuthState;
+  try {
+    entry = JSON.parse(raw) as PendingMcpOAuthState;
+  } catch {
+    return null;
+  }
+  if (!entry || entry.expiresAt <= Date.now()) return null;
 
   const expectedBuf = Buffer.from(entry.nonceHash, 'utf8');
   const actualBuf = Buffer.from(sha256Hex(cookieNonce), 'utf8');
@@ -152,6 +143,7 @@ export interface DiscoveredOAuthMetadata {
 async function fetchJsonOptional(
   url: string,
   httpRequest: typeof safeRequestPublicHttp,
+  requireHttps: boolean,
 ): Promise<Record<string, unknown> | null> {
   try {
     const res = await httpRequest(url, {
@@ -160,7 +152,7 @@ async function fetchJsonOptional(
       timeoutMs: 8000,
       maxBytes: 256 * 1024,
       forbidRedirects: false,
-      requireHttps: true,
+      requireHttps,
     });
     if (res.status < 200 || res.status >= 300) return null;
     const parsed = JSON.parse(res.bodyText);
@@ -170,20 +162,18 @@ async function fetchJsonOptional(
   }
 }
 
-/**
- * Full MCP OAuth 2.1 Discovery Chain:
- * 1. Probe MCP endpoint for 401 WWW-Authenticate resource_metadata
- * 2. RFC 9728 Path-Aware Protected Resource Metadata (/.well-known/oauth-protected-resource/<path> -> root)
- * 3. RFC 8414 / OpenID Connect Authorization Server Metadata
- */
-function assertSafeHttpsEndpoint(rawUrl: string, label: string): string {
+function assertSafeOAuthEndpoint(
+  rawUrl: string,
+  label: string,
+  allowLocalUrls: boolean,
+): string {
   let parsed: URL;
   try {
-    parsed = assertSafePublicUrlSync(rawUrl);
+    parsed = assertSafePublicUrlSync(rawUrl, { allowLocalUrls });
   } catch {
     throw new Error(`Invalid or unsafe OAuth ${label} URL.`);
   }
-  if (parsed.protocol !== 'https:') {
+  if (!allowLocalUrls && parsed.protocol !== 'https:') {
     throw new Error(`OAuth ${label} URL must use https://.`);
   }
   return parsed.href;
@@ -192,14 +182,15 @@ function assertSafeHttpsEndpoint(rawUrl: string, label: string): string {
 export async function discoverMcpOAuthMetadata(
   mcpUrl: string,
   httpRequest: typeof safeRequestPublicHttp = safeRequestPublicHttp,
+  allowLocalUrls = false,
 ): Promise<DiscoveredOAuthMetadata> {
-  const parsedMcp = assertSafePublicUrlSync(mcpUrl);
-  if (parsedMcp.protocol !== 'https:') {
+  const parsedMcp = assertSafePublicUrlSync(mcpUrl, { allowLocalUrls });
+  if (!allowLocalUrls && parsedMcp.protocol !== 'https:') {
     throw new Error('OAuth 2.1 MCP discovery requires an https:// endpoint.');
   }
+  const requireHttps = !allowLocalUrls;
   const canonicalResource = canonicalizeMcpResourceUri(mcpUrl);
 
-  // Step 1: Probe MCP endpoint to read WWW-Authenticate resource_metadata hint
   let resourceMetadataUrl: string | null = null;
   let initialScopes: string[] = [];
   try {
@@ -222,15 +213,16 @@ export async function discoverMcpOAuthMetadata(
       timeoutMs: 7000,
       maxBytes: 64 * 1024,
       forbidRedirects: true,
-      requireHttps: true,
+      requireHttps,
     });
     if (probe.status === 401 || probe.status === 403) {
       const parsed = parseWwwAuthenticateHeader(probe.headers.get('www-authenticate'));
       if (parsed.params['resource_metadata']) {
         try {
-          resourceMetadataUrl = assertSafeHttpsEndpoint(
+          resourceMetadataUrl = assertSafeOAuthEndpoint(
             parsed.params['resource_metadata'],
             'resource_metadata',
+            allowLocalUrls,
           );
         } catch {
           resourceMetadataUrl = null;
@@ -241,14 +233,11 @@ export async function discoverMcpOAuthMetadata(
       }
     }
   } catch {
-    // Continue to well-known fallback discovery
+    // Fallback to well-known discovery
   }
 
-  // Step 2: RFC 9728 Protected Resource Metadata (header URL -> path-aware -> root)
   const prmCandidates: string[] = [];
-  if (resourceMetadataUrl) {
-    prmCandidates.push(resourceMetadataUrl);
-  }
+  if (resourceMetadataUrl) prmCandidates.push(resourceMetadataUrl);
   const cleanPath = parsedMcp.pathname.replace(/^\/+|\/+$/g, '');
   if (cleanPath) {
     prmCandidates.push(`${parsedMcp.origin}/.well-known/oauth-protected-resource/${cleanPath}`);
@@ -257,7 +246,7 @@ export async function discoverMcpOAuthMetadata(
 
   let prm: Record<string, unknown> | null = null;
   for (const candidate of prmCandidates) {
-    prm = await fetchJsonOptional(candidate, httpRequest);
+    prm = await fetchJsonOptional(candidate, httpRequest, requireHttps);
     if (prm) break;
   }
 
@@ -265,7 +254,7 @@ export async function discoverMcpOAuthMetadata(
     ? (prm?.['authorization_servers'] as unknown[]).filter((s): s is string => typeof s === 'string')
     : [];
   const authServerIssuer = authServers[0]
-    ? assertSafeHttpsEndpoint(authServers[0], 'authorization_server issuer')
+    ? assertSafeOAuthEndpoint(authServers[0], 'authorization_server issuer', allowLocalUrls)
     : parsedMcp.origin;
   const prmScopes = Array.isArray(prm?.['scopes_supported'])
     ? (prm?.['scopes_supported'] as unknown[]).filter((s): s is string => typeof s === 'string')
@@ -273,7 +262,11 @@ export async function discoverMcpOAuthMetadata(
 
   let prmResource = canonicalResource;
   if (typeof prm?.['resource'] === 'string' && prm['resource'].trim()) {
-    const validatedResource = assertSafeHttpsEndpoint(prm['resource'].trim(), 'resource');
+    const validatedResource = assertSafeOAuthEndpoint(
+      prm['resource'].trim(),
+      'resource',
+      allowLocalUrls,
+    );
     const parsedResource = new URL(validatedResource);
     if (parsedResource.origin !== parsedMcp.origin) {
       throw new Error(
@@ -283,7 +276,6 @@ export async function discoverMcpOAuthMetadata(
     prmResource = validatedResource;
   }
 
-  // Step 3: RFC 8414 / OIDC Authorization Server Metadata
   const issuerUrl = new URL(authServerIssuer);
   const issuerPath = issuerUrl.pathname.replace(/^\/+|\/+$/g, '');
   const asCandidates: string[] = [];
@@ -298,26 +290,43 @@ export async function discoverMcpOAuthMetadata(
 
   let asMeta: Record<string, unknown> | null = null;
   for (const candidate of asCandidates) {
-    asMeta = await fetchJsonOptional(candidate, httpRequest);
-    if (asMeta && typeof asMeta['authorization_endpoint'] === 'string' && typeof asMeta['token_endpoint'] === 'string') {
+    asMeta = await fetchJsonOptional(candidate, httpRequest, requireHttps);
+    if (
+      asMeta &&
+      typeof asMeta['authorization_endpoint'] === 'string' &&
+      typeof asMeta['token_endpoint'] === 'string'
+    ) {
       break;
     }
   }
 
-  if (!asMeta || typeof asMeta['authorization_endpoint'] !== 'string' || typeof asMeta['token_endpoint'] !== 'string') {
+  if (
+    !asMeta ||
+    typeof asMeta['authorization_endpoint'] !== 'string' ||
+    typeof asMeta['token_endpoint'] !== 'string'
+  ) {
     throw new Error(
       'Could not discover OAuth 2.1 authorization metadata for this MCP server. Verify the URL supports MCP OAuth or use Bearer/Header authentication.',
     );
   }
 
-  const authorizationEndpoint = assertSafeHttpsEndpoint(
+  const authorizationEndpoint = assertSafeOAuthEndpoint(
     asMeta['authorization_endpoint'],
     'authorization_endpoint',
+    allowLocalUrls,
   );
-  const tokenEndpoint = assertSafeHttpsEndpoint(asMeta['token_endpoint'], 'token_endpoint');
+  const tokenEndpoint = assertSafeOAuthEndpoint(
+    asMeta['token_endpoint'],
+    'token_endpoint',
+    allowLocalUrls,
+  );
   const registrationEndpoint =
     typeof asMeta['registration_endpoint'] === 'string' && asMeta['registration_endpoint'].trim()
-      ? assertSafeHttpsEndpoint(asMeta['registration_endpoint'], 'registration_endpoint')
+      ? assertSafeOAuthEndpoint(
+          asMeta['registration_endpoint'],
+          'registration_endpoint',
+          allowLocalUrls,
+        )
       : undefined;
 
   const codeChallengeMethods = Array.isArray(asMeta['code_challenge_methods_supported'])
@@ -341,7 +350,8 @@ export async function discoverMcpOAuthMetadata(
     registrationEndpoint,
     cimdSupported: asMeta['client_id_metadata_document_supported'] === true,
     pkceS256Supported,
-    scopesSupported: initialScopes.length > 0 ? initialScopes : prmScopes.length > 0 ? prmScopes : asScopes,
+    scopesSupported:
+      initialScopes.length > 0 ? initialScopes : prmScopes.length > 0 ? prmScopes : asScopes,
     resource: prmResource,
     tokenAuthMethodsSupported,
   };
@@ -353,6 +363,8 @@ export async function resolveOAuthClientIdentity(opts: {
   manualClientSecret?: string;
   existingRegistrationMode?: McpOAuthRegistrationMode;
   httpRequest?: typeof safeRequestPublicHttp;
+  appUrl?: string;
+  allowLocalUrls?: boolean;
 }): Promise<{
   clientId: string;
   clientSecret?: string;
@@ -360,13 +372,12 @@ export async function resolveOAuthClientIdentity(opts: {
   registrationMode: McpOAuthRegistrationMode;
 }> {
   const httpRequest = opts.httpRequest ?? safeRequestPublicHttp;
-  const cimdUrl = getMcpClientMetadataUrl();
+  const cimdUrl = getMcpClientMetadataUrl(opts.appUrl);
   const trimmedClientId = opts.manualClientId?.trim() || '';
   const isStoredCimdClient =
     opts.existingRegistrationMode === 'cimd' &&
     (!trimmedClientId || trimmedClientId.endsWith(MCP_CIMD_PATH));
 
-  // Priority 1: Explicit user-supplied Client ID (pre-registered app) OR cached DCR client_id
   if (trimmedClientId && !isStoredCimdClient) {
     const hasSecret = Boolean(opts.manualClientSecret?.trim());
     const authMethod: 'none' | 'client_secret_post' | 'client_secret_basic' = !hasSecret
@@ -383,7 +394,6 @@ export async function resolveOAuthClientIdentity(opts: {
     };
   }
 
-  // Priority 2: MCP 2025-11-25 Client ID Metadata Document (CIMD)
   if (opts.meta.cimdSupported && cimdUrl.startsWith('https://')) {
     return {
       clientId: cimdUrl,
@@ -392,7 +402,6 @@ export async function resolveOAuthClientIdentity(opts: {
     };
   }
 
-  // Priority 3: RFC 7591 Dynamic Client Registration (DCR)
   if (opts.meta.registrationEndpoint) {
     const regResp = await httpRequest(opts.meta.registrationEndpoint, {
       method: 'POST',
@@ -402,8 +411,8 @@ export async function resolveOAuthClientIdentity(opts: {
       },
       body: JSON.stringify({
         client_name: 'Dispatch',
-        client_uri: getAppUrl(),
-        redirect_uris: [getMcpCallbackUrl()],
+        client_uri: getAppUrl(opts.appUrl),
+        redirect_uris: [getMcpCallbackUrl(opts.appUrl)],
         grant_types: ['authorization_code', 'refresh_token'],
         response_types: ['code'],
         token_endpoint_auth_method: 'none',
@@ -411,7 +420,7 @@ export async function resolveOAuthClientIdentity(opts: {
       timeoutMs: 10_000,
       maxBytes: 128 * 1024,
       forbidRedirects: true,
-      requireHttps: true,
+      requireHttps: !opts.allowLocalUrls,
     });
     if (regResp.status >= 200 && regResp.status < 300) {
       const regData = JSON.parse(regResp.bodyText) as {
@@ -437,7 +446,7 @@ export async function resolveOAuthClientIdentity(opts: {
   }
 
   throw new Error(
-    `This MCP server requires a pre-registered OAuth Client ID. Register the redirect callback URL (${getMcpCallbackUrl()}) with the provider and enter the Client ID under Advanced OAuth settings.`,
+    `This MCP server requires a pre-registered OAuth Client ID. Register the redirect callback URL (${getMcpCallbackUrl(opts.appUrl)}) with the provider and enter the Client ID under Advanced OAuth settings.`,
   );
 }
 
@@ -445,6 +454,8 @@ export async function exchangeAuthorizationCode(opts: {
   pending: PendingMcpOAuthState;
   code: string;
   httpRequest?: typeof safeRequestPublicHttp;
+  appUrl?: string;
+  allowLocalUrls?: boolean;
 }): Promise<{
   accessToken: string;
   refreshToken?: string;
@@ -457,7 +468,7 @@ export async function exchangeAuthorizationCode(opts: {
   const form = new URLSearchParams({
     grant_type: 'authorization_code',
     code,
-    redirect_uri: getMcpCallbackUrl(),
+    redirect_uri: getMcpCallbackUrl(opts.appUrl),
     code_verifier: pending.codeVerifier,
     resource: pending.resource,
   });
@@ -483,7 +494,7 @@ export async function exchangeAuthorizationCode(opts: {
     timeoutMs: 12_000,
     maxBytes: 128 * 1024,
     forbidRedirects: true,
-    requireHttps: true,
+    requireHttps: !opts.allowLocalUrls,
   });
 
   let data: {
@@ -514,20 +525,30 @@ export async function exchangeAuthorizationCode(opts: {
 }
 
 /**
- * Serialized OAuth 2.1 refresh token exchange with per-connector lock so concurrent tool calls
- * never race and invalidate rotating refresh tokens.
+ * Distributed-lock serialized OAuth 2.1 refresh token exchange backed by Redis + Postgres vault.
  */
-export async function refreshMcpAccessToken(
-  ownerId: string,
-  connectorId: string,
-  httpRequest: typeof safeRequestPublicHttp = safeRequestPublicHttp,
-): Promise<boolean> {
-  const lockKey = `${ownerId}:${connectorId}`;
-  const inFlight = refreshLocks.get(lockKey);
-  if (inFlight) return inFlight;
+export async function refreshMcpAccessToken(opts: {
+  vault: McpVaultStore;
+  coord: CoordinationStore;
+  ownerId: string;
+  connectorId: string;
+  httpRequest?: typeof safeRequestPublicHttp;
+  allowLocalUrls?: boolean;
+}): Promise<boolean> {
+  const { vault, coord, ownerId, connectorId } = opts;
+  const httpRequest = opts.httpRequest ?? safeRequestPublicHttp;
+  const lockKey = `dispatch:oauth:refresh:${ownerId}:${connectorId}`;
 
-  const task = (async (): Promise<boolean> => {
-    const rec = getMcpCredentials(ownerId, connectorId);
+  const lockToken = await coord.acquireLock(lockKey, REFRESH_LOCK_TTL_MS);
+  if (!lockToken) {
+    // Another worker/replica is actively refreshing — wait briefly and trust the updated vault record.
+    await new Promise((r) => setTimeout(r, 600));
+    const latest = await vault.getCredentials(ownerId, connectorId);
+    return Boolean(latest?.oauthAccessToken && (!latest.oauthExpiresAt || latest.oauthExpiresAt > Date.now() + 15_000));
+  }
+
+  try {
+    const rec = await vault.getCredentials(ownerId, connectorId);
     if (!rec?.oauthRefreshToken || !rec.oauthTokenEndpoint || !rec.oauthClientId) {
       return false;
     }
@@ -536,9 +557,7 @@ export async function refreshMcpAccessToken(
       grant_type: 'refresh_token',
       refresh_token: rec.oauthRefreshToken,
     });
-    if (rec.oauthResource) {
-      form.set('resource', rec.oauthResource);
-    }
+    if (rec.oauthResource) form.set('resource', rec.oauthResource);
 
     const headers: Record<string, string> = {
       Accept: 'application/json',
@@ -549,58 +568,49 @@ export async function refreshMcpAccessToken(
       headers['Authorization'] = `Basic ${basic}`;
     } else {
       form.set('client_id', rec.oauthClientId);
-      if (rec.oauthClientSecret) {
-        form.set('client_secret', rec.oauthClientSecret);
-      }
+      if (rec.oauthClientSecret) form.set('client_secret', rec.oauthClientSecret);
     }
 
-    try {
-      const res = await httpRequest(rec.oauthTokenEndpoint, {
-        method: 'POST',
-        headers,
-        body: form.toString(),
-        timeoutMs: 10_000,
-        maxBytes: 128 * 1024,
-        forbidRedirects: true,
-        requireHttps: true,
-      });
-      if (res.status < 200 || res.status >= 300) {
-        saveMcpCredentials(ownerId, connectorId, {
-          authType: 'oauth',
-          lastError: `Token refresh failed (HTTP ${res.status}). Reconnect connector.`,
-        });
-        return false;
-      }
-      const data = JSON.parse(res.bodyText) as {
-        access_token?: string;
-        refresh_token?: string;
-        expires_in?: number;
-        scope?: string;
-      };
-      if (!data.access_token) return false;
-      const expiresAt =
-        typeof data.expires_in === 'number' && data.expires_in > 0
-          ? Date.now() + data.expires_in * 1000
-          : null;
-      saveMcpCredentials(ownerId, connectorId, {
+    const res = await httpRequest(rec.oauthTokenEndpoint, {
+      method: 'POST',
+      headers,
+      body: form.toString(),
+      timeoutMs: 10_000,
+      maxBytes: 128 * 1024,
+      forbidRedirects: true,
+      requireHttps: !opts.allowLocalUrls,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      await vault.saveCredentials(ownerId, connectorId, {
         authType: 'oauth',
-        oauthAccessToken: data.access_token,
-        oauthRefreshToken: data.refresh_token || rec.oauthRefreshToken,
-        oauthExpiresAt: expiresAt,
-        oauthScope: typeof data.scope === 'string' ? data.scope : rec.oauthScope,
-        lastError: null,
+        lastError: `Token refresh failed (HTTP ${res.status}). Reconnect connector.`,
       });
-      return true;
-    } catch {
       return false;
     }
-  })();
-
-  refreshLocks.set(lockKey, task);
-  try {
-    return await task;
+    const data = JSON.parse(res.bodyText) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      scope?: string;
+    };
+    if (!data.access_token) return false;
+    const expiresAt =
+      typeof data.expires_in === 'number' && data.expires_in > 0
+        ? Date.now() + data.expires_in * 1000
+        : null;
+    await vault.saveCredentials(ownerId, connectorId, {
+      authType: 'oauth',
+      oauthAccessToken: data.access_token,
+      oauthRefreshToken: data.refresh_token || rec.oauthRefreshToken,
+      oauthExpiresAt: expiresAt,
+      oauthScope: typeof data.scope === 'string' ? data.scope : rec.oauthScope,
+      lastError: null,
+    });
+    return true;
+  } catch {
+    return false;
   } finally {
-    refreshLocks.delete(lockKey);
+    await coord.releaseLock(lockKey, lockToken).catch(() => {});
   }
 }
 

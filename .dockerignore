@@ -1,0 +1,12 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+node_modules
+dist
+tests
+*.log
+npm-debug.log*
+.DS_Store
+.aistudio

@@ -148,9 +148,9 @@ export function DataAccessTab({
       </div>
 
       <p className="mt-5 text-[12.5px] text-[#6B7280] leading-relaxed">
-        All records are strictly scoped to your authenticated user path in Cloud Firestore, API keys
-        remain server-side only, and sandbox endpoints verify your signed ID token before serving
-        files.
+        All records are strictly scoped to your authenticated workspace owner ID in PostgreSQL,
+        secrets remain server-side only, and sandbox endpoints verify your signed session before
+        serving S3/MinIO artifacts.
       </p>
     </div>
   );

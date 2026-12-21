@@ -1,10 +1,17 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import type { ZodType } from 'zod';
+import type { CoordinationStore } from '../infra/coordination.ts';
+import type { AuthenticatedRequest } from '../localAuth.ts';
 import { isAllowedRequestOrigin } from '../mcpOAuth.ts';
 import { sendApiError, type ApiErrorDetail } from './errors.ts';
 
-export class RateLimiter {
+export interface RateLimitBackend {
+  check(key: string, maxRequests: number, windowMs: number): Promise<boolean> | boolean;
+  reset?(): void;
+}
+
+export class RateLimiter implements RateLimitBackend {
   private readonly buckets = new Map<string, number[]>();
 
   check(key: string, maxRequests: number, windowMs: number): boolean {
@@ -32,6 +39,18 @@ export class RateLimiter {
   }
 }
 
+export class DistributedRateLimiter implements RateLimitBackend {
+  private readonly coord: CoordinationStore;
+
+  constructor(coord: CoordinationStore) {
+    this.coord = coord;
+  }
+
+  async check(key: string, maxRequests: number, windowMs: number): Promise<boolean> {
+    return this.coord.checkRateLimit(key, maxRequests, windowMs);
+  }
+}
+
 export function requestContextMiddleware(_req: Request, res: Response, next: NextFunction): void {
   const requestId = crypto.randomUUID().slice(0, 12);
   res.setHeader('X-Request-Id', requestId);
@@ -42,7 +61,9 @@ export function requestContextMiddleware(_req: Request, res: Response, next: Nex
 }
 
 export function requireAllowedOrigin(req: Request, res: Response, next: NextFunction): void {
-  if (req.headers.origin && !isAllowedRequestOrigin(req.headers.origin)) {
+  const configuredAppUrl =
+    typeof req.app?.locals?.appUrl === 'string' ? req.app.locals.appUrl : undefined;
+  if (req.headers.origin && !isAllowedRequestOrigin(req.headers.origin, configuredAppUrl)) {
     sendApiError(res, 403, 'FORBIDDEN_ORIGIN', 'Forbidden origin.');
     return;
   }
@@ -99,7 +120,7 @@ export function validateParams<T>(schema: ZodType<T>): RequestHandler {
 }
 
 export function createRateLimitMiddleware(
-  limiter: RateLimiter,
+  limiter: RateLimitBackend,
   options: {
     bucket: string;
     maxRequests: number;
@@ -108,21 +129,26 @@ export function createRateLimitMiddleware(
     keyFn?: (req: Request) => string;
   },
 ): RequestHandler {
-  return (req: Request, res: Response, next: NextFunction) => {
-    const subject =
-      options.keyFn?.(req) ??
-      (req as Request & { firebaseUser?: { uid: string } }).firebaseUser?.uid ??
-      req.ip ??
-      'anon';
-    if (!limiter.check(`${options.bucket}:${subject}`, options.maxRequests, options.windowMs)) {
-      sendApiError(
-        res,
-        429,
-        'RATE_LIMITED',
-        options.message || 'Too many requests. Please wait a moment.',
+  return async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const subject = options.keyFn?.(req) ?? req.user?.uid ?? req.ip ?? 'anon';
+    try {
+      const allowed = await limiter.check(
+        `${options.bucket}:${subject}`,
+        options.maxRequests,
+        options.windowMs,
       );
-      return;
+      if (!allowed) {
+        sendApiError(
+          res,
+          429,
+          'RATE_LIMITED',
+          options.message || 'Too many requests. Please wait a moment.',
+        );
+        return;
+      }
+      next();
+    } catch {
+      next();
     }
-    next();
   };
 }

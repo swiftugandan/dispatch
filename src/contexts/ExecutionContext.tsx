@@ -22,11 +22,6 @@ import { useMcpGovernance } from './McpGovernanceContext';
 import { useToast } from './ToastContext';
 import { useWorkspaceData } from './WorkspaceDataContext';
 
-/**
- * Low-frequency execution state + stable action callbacks.
- * Never changes on streamed token deltas, so top-level workspace chrome,
- * search inputs, and modals do not re-render while agents stream.
- */
 export interface ExecutionActionsContextValue {
   chiefBusy: boolean;
   activeWorkerTaskIds: Record<string, WorkerActorId>;
@@ -39,9 +34,6 @@ export interface ExecutionActionsContextValue {
   stopWorker: (taskId: string) => void;
 }
 
-/**
- * High-frequency Elena streaming state isolated to ChiefDock consumers.
- */
 export interface ChiefStreamContextValue {
   chiefDraft: string;
   chiefBusy: boolean;
@@ -51,9 +43,6 @@ export interface ChiefStreamContextValue {
   lastFailedChiefText: string | null;
 }
 
-/**
- * High-frequency specialist streaming buffers isolated to board/stage/inspector consumers.
- */
 export interface WorkerStreamContextValue {
   liveCaptions: Record<string, string>;
   liveTranscripts: Record<string, string>;
@@ -73,6 +62,7 @@ export function ExecutionProvider({ children }: { children: ReactNode }) {
     agentOverridesRef,
     mcpConnectorsRef,
     bumpTaskLogRefresh,
+    refreshBoard,
   } = useWorkspaceData();
   const {
     enqueueApproval,
@@ -178,6 +168,7 @@ export function ExecutionProvider({ children }: { children: ReactNode }) {
           setCaption,
           setTranscript,
           bumpTaskLogRefresh,
+          refreshBoard,
           enqueueWorkerReport,
           enqueueApproval,
           enqueueStepUp,
@@ -205,6 +196,7 @@ export function ExecutionProvider({ children }: { children: ReactNode }) {
       setCaption,
       setTranscript,
       bumpTaskLogRefresh,
+      refreshBoard,
       enqueueWorkerReport,
       enqueueApproval,
       enqueueStepUp,
@@ -287,6 +279,7 @@ export function ExecutionProvider({ children }: { children: ReactNode }) {
           setChiefError,
           setLastFailedChiefText,
           bumpTaskLogRefresh,
+          refreshBoard,
           dispatchWorkerAgent,
           enqueueApproval,
           enqueueStepUp,
@@ -313,6 +306,7 @@ export function ExecutionProvider({ children }: { children: ReactNode }) {
       mcpConnectorsRef,
       appendChiefTool,
       bumpTaskLogRefresh,
+      refreshBoard,
       dispatchWorkerAgent,
       scheduleReportDrain,
       enqueueApproval,
@@ -342,7 +336,8 @@ export function ExecutionProvider({ children }: { children: ReactNode }) {
     lastBoardHashRef.current = '';
     lastDateKeyRef.current = '';
     await clearChiefConversation(uid);
-  }, [uid]);
+    await refreshBoard();
+  }, [uid, refreshBoard]);
 
   const actionsValue = useMemo<ExecutionActionsContextValue>(
     () => ({

@@ -117,7 +117,7 @@ export const VALIDATION_LIMITS = {
   checkpointMaxChunks: 14,
 } as const;
 
-export type ModelId = 'gemini-helium' | 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
+export type ModelId = string;
 export type AgentModelOverride = 'default' | ModelId;
 
 export interface AgentOverrideDTO {
@@ -141,33 +141,69 @@ export const DEFAULT_AGENT_INSTRUCTIONS: Record<ActorId, string> = {
     'You are Nadia, the Editorial & QA Reviewer on Dispatch. Audit deliverables rigorously for gaps, clarity, risk, edge cases, factual accuracy, and acceptance criteria. Cross-check peer cards and verify cited claims.',
 };
 
+export const LOCAL_MODEL_CATALOG: Array<{
+  id: ModelId;
+  label: string;
+  description: string;
+  provider: 'local_openai';
+}> = [
+  {
+    id: 'qwen2.5-coder:14b',
+    label: 'Qwen 2.5 Coder 14B (Local)',
+    description: 'Recommended local coding & tool-calling model via Ollama / llama.cpp',
+    provider: 'local_openai',
+  },
+  {
+    id: 'llama3.3:70b',
+    label: 'Llama 3.3 70B (Local)',
+    description: 'High-reasoning local workstation model for planning and review',
+    provider: 'local_openai',
+  },
+  {
+    id: 'qwen2.5:7b',
+    label: 'Qwen 2.5 7B (Local)',
+    description: 'Lightweight local model for fast laptop triage and drafting',
+    provider: 'local_openai',
+  },
+];
+
+export const GEMINI_MODEL_CATALOG: Array<{
+  id: ModelId;
+  label: string;
+  description: string;
+  provider: 'gemini';
+}> = [
+  {
+    id: 'gemini-helium',
+    label: 'Gemini Helium',
+    description: 'Balanced speed and reasoning for coordination and general work',
+    provider: 'gemini',
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    label: 'Gemini 4 Hydrogen',
+    description: 'Stronger reasoning depth for complex planning and analysis',
+    provider: 'gemini',
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash Lite',
+    description: 'Fastest and lightest option for quick triage and routine drafts',
+    provider: 'gemini',
+  },
+];
+
 export const ALLOWED_MODELS: ModelId[] = [
-  'gemini-helium',
-  'gemini-4-hydrogen',
-  'gemini-3.5-flash-lite',
+  ...LOCAL_MODEL_CATALOG.map((m) => m.id),
+  ...GEMINI_MODEL_CATALOG.map((m) => m.id),
 ];
 
 export const MODEL_CATALOG: Array<{
   id: ModelId;
   label: string;
   description: string;
-}> = [
-  {
-    id: 'gemini-helium',
-    label: 'Gemini Helium',
-    description: 'Balanced speed and reasoning for coordination and general work',
-  },
-  {
-    id: 'gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen',
-    description: 'Stronger reasoning depth for complex planning and analysis',
-  },
-  {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash Lite',
-    description: 'Fastest and lightest option for quick triage and routine drafts',
-  },
-];
+  provider: 'local_openai' | 'gemini';
+}> = [...LOCAL_MODEL_CATALOG, ...GEMINI_MODEL_CATALOG];
 
 export interface WorkspaceSettingsDTO {
   autoReportEnabled: boolean;
@@ -187,6 +223,6 @@ export const DEFAULT_WORKSPACE_SETTINGS: WorkspaceSettingsDTO = {
   defaultPriority: 'medium',
   disabledActors: [],
   chiefCustomGuidance: '',
-  chiefModel: 'gemini-helium',
-  workerModel: 'gemini-helium',
+  chiefModel: 'qwen2.5-coder:14b',
+  workerModel: 'qwen2.5-coder:14b',
 };

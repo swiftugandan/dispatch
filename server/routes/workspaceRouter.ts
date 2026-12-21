@@ -3,24 +3,20 @@ import {
   workspaceFileQuerySchema,
   workspaceTaskParamsSchema,
 } from '../../src/shared/schemas.ts';
-import type { AuthenticatedRequest } from '../firebaseAuth.ts';
+import type { WorkspaceObjectStore } from '../infra/objectStorage.ts';
+import type { AuthenticatedRequest } from '../localAuth.ts';
 import { safeWorkspaceError, sendApiError } from '../http/errors.ts';
 import {
   createRateLimitMiddleware,
   validateParams,
   validateQuery,
-  type RateLimiter,
+  type RateLimitBackend,
 } from '../http/middleware.ts';
-import {
-  deleteTaskWorkspace,
-  listWorkspaceFiles,
-  readWorkspaceFile,
-  readWorkspaceFileBuffer,
-} from '../workspaceSandbox.ts';
 
 export interface WorkspaceRouterDeps {
+  objectStore: WorkspaceObjectStore | null;
   authMiddleware: RequestHandler;
-  rateLimiter: RateLimiter;
+  rateLimiter: RateLimitBackend;
 }
 
 type ValidatedWorkspaceReq = AuthenticatedRequest & {
@@ -35,6 +31,7 @@ const INVALID_PATH_PREFIXES = [
   'Use relative paths',
   'Path traversal outside',
   'Access outside the',
+  'File path is too long',
 ];
 
 function workspaceReadErrorStatus(err: unknown): { status: number; code: string } {
@@ -64,15 +61,29 @@ export function createWorkspaceRouter(deps: WorkspaceRouterDeps): Router {
     message: 'Too many workspace requests. Please wait a moment.',
   });
 
+  const requireObjectStore: RequestHandler = (_req, res, next) => {
+    if (!deps.objectStore) {
+      sendApiError(
+        res,
+        503,
+        'OBJECT_STORAGE_NOT_CONFIGURED',
+        'S3-compatible object storage (MinIO/S3) is not configured on this Dispatch server.',
+      );
+      return;
+    }
+    next();
+  };
+
   router.get(
     '/api/workspace/:taskId/files',
     deps.authMiddleware,
+    requireObjectStore,
     workspaceLimit,
     validateParams(workspaceTaskParamsSchema),
-    (req: AuthenticatedRequest, res: Response) => {
-      const ownerId = req.firebaseUser!.uid;
+    async (req: AuthenticatedRequest, res: Response) => {
+      const ownerId = req.user!.uid;
       try {
-        const listing = listWorkspaceFiles(ownerId, getValidatedTaskId(req));
+        const listing = await deps.objectStore!.listFiles(ownerId, getValidatedTaskId(req));
         res.json(listing);
       } catch (err) {
         sendApiError(
@@ -88,13 +99,18 @@ export function createWorkspaceRouter(deps: WorkspaceRouterDeps): Router {
   router.get(
     '/api/workspace/:taskId/file',
     deps.authMiddleware,
+    requireObjectStore,
     workspaceLimit,
     validateParams(workspaceTaskParamsSchema),
     validateQuery(workspaceFileQuerySchema),
-    (req: AuthenticatedRequest, res: Response) => {
-      const ownerId = req.firebaseUser!.uid;
+    async (req: AuthenticatedRequest, res: Response) => {
+      const ownerId = req.user!.uid;
       try {
-        const file = readWorkspaceFile(ownerId, getValidatedTaskId(req), getValidatedPath(req));
+        const file = await deps.objectStore!.readFilePreview(
+          ownerId,
+          getValidatedTaskId(req),
+          getValidatedPath(req),
+        );
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.json(file);
       } catch (err) {
@@ -107,13 +123,14 @@ export function createWorkspaceRouter(deps: WorkspaceRouterDeps): Router {
   router.get(
     '/api/workspace/:taskId/download',
     deps.authMiddleware,
+    requireObjectStore,
     workspaceLimit,
     validateParams(workspaceTaskParamsSchema),
     validateQuery(workspaceFileQuerySchema),
-    (req: AuthenticatedRequest, res: Response) => {
-      const ownerId = req.firebaseUser!.uid;
+    async (req: AuthenticatedRequest, res: Response) => {
+      const ownerId = req.user!.uid;
       try {
-        const { filename, buffer } = readWorkspaceFileBuffer(
+        const { filename, buffer } = await deps.objectStore!.readFileBuffer(
           ownerId,
           getValidatedTaskId(req),
           getValidatedPath(req),
@@ -138,12 +155,13 @@ export function createWorkspaceRouter(deps: WorkspaceRouterDeps): Router {
   router.delete(
     '/api/workspace/:taskId',
     deps.authMiddleware,
+    requireObjectStore,
     workspaceLimit,
     validateParams(workspaceTaskParamsSchema),
-    (req: AuthenticatedRequest, res: Response) => {
-      const ownerId = req.firebaseUser!.uid;
+    async (req: AuthenticatedRequest, res: Response) => {
+      const ownerId = req.user!.uid;
       try {
-        deleteTaskWorkspace(ownerId, getValidatedTaskId(req));
+        await deps.objectStore!.deleteTaskWorkspace(ownerId, getValidatedTaskId(req));
         res.json({ ok: true });
       } catch (err) {
         sendApiError(

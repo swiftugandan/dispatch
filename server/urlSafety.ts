@@ -106,7 +106,10 @@ export function isBlockedHostname(hostname: string): boolean {
   return false;
 }
 
-export function assertSafePublicUrlSync(rawUrl: string): URL {
+export function assertSafePublicUrlSync(
+  rawUrl: string,
+  options: { allowLocalUrls?: boolean } = {},
+): URL {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -119,7 +122,7 @@ export function assertSafePublicUrlSync(rawUrl: string): URL {
   if (parsed.username || parsed.password) {
     throw new Error('URLs with embedded credentials are not allowed.');
   }
-  if (isBlockedHostname(parsed.hostname)) {
+  if (!options.allowLocalUrls && isBlockedHostname(parsed.hostname)) {
     throw new Error('Private or local network URLs are blocked.');
   }
   return parsed;
@@ -131,12 +134,15 @@ export interface ResolvedPublicTarget {
   pinnedFamily: 4 | 6;
 }
 
-export async function resolveSafePublicTarget(rawUrl: string): Promise<ResolvedPublicTarget> {
-  const parsed = assertSafePublicUrlSync(rawUrl);
+export async function resolveSafePublicTarget(
+  rawUrl: string,
+  options: { allowLocalUrls?: boolean } = {},
+): Promise<ResolvedPublicTarget> {
+  const parsed = assertSafePublicUrlSync(rawUrl, options);
   const host = parsed.hostname.replace(/^\[|\]$/g, '');
   const literalFamily = net.isIP(host);
   if (literalFamily === 4 || literalFamily === 6) {
-    if (isBlockedIpAddress(host)) {
+    if (!options.allowLocalUrls && isBlockedIpAddress(host)) {
       throw new Error('Private or local network URLs are blocked.');
     }
     return { url: parsed, pinnedAddress: host, pinnedFamily: literalFamily };
@@ -150,9 +156,11 @@ export async function resolveSafePublicTarget(rawUrl: string): Promise<ResolvedP
   if (records.length === 0) {
     throw new Error(`Host ${host} returned no DNS records.`);
   }
-  for (const rec of records) {
-    if (isBlockedIpAddress(rec.address)) {
-      throw new Error('Host resolves to a private or local network address.');
+  if (!options.allowLocalUrls) {
+    for (const rec of records) {
+      if (isBlockedIpAddress(rec.address)) {
+        throw new Error('Host resolves to a private or local network address.');
+      }
     }
   }
   const primary = records[0];
@@ -163,8 +171,11 @@ export async function resolveSafePublicTarget(rawUrl: string): Promise<ResolvedP
   };
 }
 
-export async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
-  const target = await resolveSafePublicTarget(rawUrl);
+export async function assertSafePublicUrl(
+  rawUrl: string,
+  options: { allowLocalUrls?: boolean } = {},
+): Promise<URL> {
+  const target = await resolveSafePublicTarget(rawUrl, options);
   return target.url;
 }
 

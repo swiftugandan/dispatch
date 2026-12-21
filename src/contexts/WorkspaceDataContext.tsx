@@ -9,55 +9,42 @@ import {
   type MutableRefObject,
   type ReactNode,
 } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import {
-  collection,
-  doc,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  where,
-} from 'firebase/firestore';
-import { auth, db, googleProvider, testConnection } from '../lib/firebase';
 import {
   appendTaskLog,
   createTaskDoc,
   deleteAgentOverride,
   deleteMcpConnector,
   deleteTaskDoc,
-  ensureUserProfile,
+  fetchAuthMe,
+  fetchBoardSnapshot,
+  loginLocalAccount,
+  logoutLocalAccount,
   moveTaskColumn,
+  registerLocalAccount,
   saveAgentOverride,
   saveMcpConnector,
   saveWorkspaceSettings,
   seedSampleBoard,
   toggleMcpConnectorEnabled,
   updateMcpConnectorScope,
-  updateProfileDisplayName,
   updateTaskDetails,
-  type StoredAgentOverride,
+  type LocalUser,
   type StoredMcpConnector,
   type StoredMessage,
   type StoredProfile,
-  type StoredSettings,
   type StoredTask,
 } from '../lib/store';
+import { getRuntimeConfig } from '../lib/runtimeConfig';
 import { toBoardTaskDTO, toMcpConnectorDTO } from '../lib/workspaceHelpers';
 import { generateNextTaskCode } from '../shared/format';
 import {
-  ACTOR_ROSTER,
-  ALLOWED_MODELS,
   COLUMN_LABELS,
   DEFAULT_WORKSPACE_SETTINGS,
-  MCP_VALIDATION_LIMITS,
   type ActorId,
-  type AgentModelOverride,
   type AgentOverrideDTO,
   type ColumnId,
   type McpAgentScopeMode,
   type McpConnectorDTO,
-  type ModelId,
   type PriorityLevel,
   type WorkspaceSettingsDTO,
 } from '../shared/types';
@@ -65,7 +52,10 @@ import { useToast } from './ToastContext';
 
 interface WorkspaceDataContextValue {
   authReady: boolean;
-  user: User | null;
+  authMode: 'local_owner' | 'local_password';
+  databaseReady: boolean;
+  hasUsers: boolean;
+  user: LocalUser | null;
   uid: string | null;
   profile: StoredProfile | null;
   authError: string | null;
@@ -84,9 +74,11 @@ interface WorkspaceDataContextValue {
   agentOverridesRef: MutableRefObject<Partial<Record<ActorId, AgentOverrideDTO>>>;
   mcpConnectorsRef: MutableRefObject<McpConnectorDTO[]>;
   bumpTaskLogRefresh: (taskId: string) => void;
-  signInWithGoogle: () => Promise<boolean>;
+  refreshBoard: () => Promise<void>;
+  refreshAuth: () => Promise<boolean>;
+  loginLocal: (email: string, password: string) => Promise<boolean>;
+  registerLocal: (email: string, displayName: string, password: string) => Promise<boolean>;
   signOutUser: () => Promise<void>;
-  getIdToken: () => Promise<string>;
   addBacklogTask: (data: {
     title: string;
     description: string;
@@ -119,16 +111,22 @@ const WorkspaceDataContext = createContext<WorkspaceDataContextValue | null>(nul
 
 export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
   const { pushToast } = useToast();
+  const runtimeCfg = getRuntimeConfig();
 
   const [authReady, setAuthReady] = useState(false);
-  const [user, setUser] = useState<User | null>(null);
+  const [authMode, setAuthMode] = useState<'local_owner' | 'local_password'>(runtimeCfg.authMode);
+  const [databaseReady, setDatabaseReady] = useState(true);
+  const [hasUsers, setHasUsers] = useState(true);
+  const [user, setUser] = useState<LocalUser | null>(null);
   const [profile, setProfile] = useState<StoredProfile | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
 
-  const [workspaceSettings, setWorkspaceSettings] = useState<WorkspaceSettingsDTO>(
-    DEFAULT_WORKSPACE_SETTINGS,
-  );
+  const [workspaceSettings, setWorkspaceSettings] = useState<WorkspaceSettingsDTO>({
+    ...DEFAULT_WORKSPACE_SETTINGS,
+    chiefModel: runtimeCfg.defaultModel,
+    workerModel: runtimeCfg.defaultModel,
+  });
   const [agentOverrides, setAgentOverrides] = useState<Partial<Record<ActorId, AgentOverrideDTO>>>({});
   const [mcpConnectors, setMcpConnectors] = useState<StoredMcpConnector[]>([]);
   const [tasks, setTasks] = useState<StoredTask[]>([]);
@@ -138,9 +136,10 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
   const [taskLogRefreshMap, setTaskLogRefreshMap] = useState<Record<string, number>>({});
 
   const tasksRef = useRef<StoredTask[]>([]);
-  const settingsRef = useRef<WorkspaceSettingsDTO>(DEFAULT_WORKSPACE_SETTINGS);
+  const settingsRef = useRef<WorkspaceSettingsDTO>(workspaceSettings);
   const agentOverridesRef = useRef<Partial<Record<ActorId, AgentOverrideDTO>>>({});
   const mcpConnectorsRef = useRef<McpConnectorDTO[]>([]);
+  const refreshTimerRef = useRef<number | null>(null);
 
   const mcpConnectorDTOs = useMemo(
     () => mcpConnectors.map(toMcpConnectorDTO),
@@ -170,219 +169,180 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
     }));
   }, []);
 
-  // Boot connection check + Firebase Auth listener
-  useEffect(() => {
-    void testConnection();
-    const unsub = onAuthStateChanged(auth, (nextUser) => {
-      setUser(nextUser);
-      setAuthReady(true);
-      if (!nextUser) {
-        setProfile(null);
-        setWorkspaceSettings(DEFAULT_WORKSPACE_SETTINGS);
-        setAgentOverrides({});
-        setMcpConnectors([]);
-        setTasks([]);
-        setMessages([]);
-        setLoadingBoard(false);
-      }
+  const clearWorkspaceState = useCallback(() => {
+    setProfile(null);
+    setWorkspaceSettings({
+      ...DEFAULT_WORKSPACE_SETTINGS,
+      chiefModel: runtimeCfg.defaultModel,
+      workerModel: runtimeCfg.defaultModel,
     });
-    return unsub;
-  }, []);
+    setAgentOverrides({});
+    setMcpConnectors([]);
+    setTasks([]);
+    setMessages([]);
+    setLoadingBoard(false);
+  }, [runtimeCfg.defaultModel]);
+
+  const refreshAuth = useCallback(async (): Promise<boolean> => {
+    try {
+      const me = await fetchAuthMe();
+      setAuthMode(me.authMode);
+      setDatabaseReady(me.databaseReady);
+      setHasUsers(me.hasUsers);
+      setUser(me.user);
+      if (me.user) {
+        setProfile({
+          ownerId: me.user.uid,
+          displayName: me.user.displayName,
+          seeded: false,
+          createdAt: null,
+          updatedAt: null,
+        });
+      } else {
+        clearWorkspaceState();
+      }
+      setAuthReady(true);
+      return Boolean(me.user);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Could not verify session.');
+      setDatabaseReady(false);
+      setUser(null);
+      clearWorkspaceState();
+      setAuthReady(true);
+      return false;
+    }
+  }, [clearWorkspaceState]);
+
+  useEffect(() => {
+    void refreshAuth();
+  }, [refreshAuth]);
 
   const uid = user?.uid ?? null;
 
-  // Attach live owner-scoped Firestore subscriptions when authenticated
+  const refreshBoard = useCallback(async () => {
+    if (!uid) return;
+    try {
+      const snap = await fetchBoardSnapshot(uid);
+      setTasks(snap.tasks);
+      setMessages(snap.messages);
+      setWorkspaceSettings(snap.settings);
+      setAgentOverrides(snap.agentOverrides);
+      setMcpConnectors(snap.mcpConnectors);
+      setProfile((prev) => ({
+        ownerId: uid,
+        displayName: prev?.displayName || user?.displayName || 'Workspace Owner',
+        seeded: snap.tasks.length > 0 || Boolean(prev?.seeded),
+        createdAt: prev?.createdAt ?? null,
+        updatedAt: prev?.updatedAt ?? null,
+      }));
+      setLoadingBoard(false);
+    } catch (err) {
+      setLoadingBoard(false);
+      console.error('Board snapshot fetch error:', err);
+    }
+  }, [uid, user?.displayName]);
+
+  // Initial board load + real-time SSE subscription via Redis Pub/Sub
   useEffect(() => {
-    if (!authReady || !uid || !user) return;
-    let active = true;
+    if (!authReady || !uid) return;
     setLoadingBoard(true);
+    void refreshBoard();
 
-    ensureUserProfile(uid, user.displayName || 'Workspace Owner')
-      .then((prof) => {
-        if (active) setProfile(prof);
-      })
-      .catch((err) => console.error(err));
-
-    const tasksPath = `users/${uid}/tasks`;
-    const unsubTasks = onSnapshot(
-      query(
-        collection(db, 'users', uid, 'tasks'),
-        where('ownerId', '==', uid),
-        orderBy('order', 'asc'),
-        limit(200),
-      ),
-      (snap) => {
-        const rows: StoredTask[] = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<StoredTask, 'id'>),
-        }));
-        setTasks(rows);
-        setLoadingBoard(false);
-      },
-      (error) => {
-        console.error(`Firestore listener error (${tasksPath}):`, error);
-        setLoadingBoard(false);
-        pushToast('error', 'Could not sync board tasks. Check your connection.');
-      },
-    );
-
-    const msgsPath = `users/${uid}/messages`;
-    const unsubMsgs = onSnapshot(
-      query(
-        collection(db, 'users', uid, 'messages'),
-        where('ownerId', '==', uid),
-        orderBy('createdAt', 'desc'),
-        limit(120),
-      ),
-      (snap) => {
-        const rows: StoredMessage[] = snap.docs
-          .map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<StoredMessage, 'id'>),
-          }))
-          .reverse();
-        setMessages(rows);
-      },
-      (error) => {
-        console.error(`Firestore listener error (${msgsPath}):`, error);
-        pushToast('error', 'Could not sync Chief of Staff messages.');
-      },
-    );
-
-    const settingsPath = `users/${uid}/settings/config`;
-    const unsubSettings = onSnapshot(
-      doc(db, 'users', uid, 'settings', 'config'),
-      (snap) => {
-        if (!snap.exists()) {
-          setWorkspaceSettings(DEFAULT_WORKSPACE_SETTINGS);
-          return;
-        }
-        const raw = snap.data() as Partial<StoredSettings>;
-        setWorkspaceSettings({
-          autoReportEnabled: raw.autoReportEnabled !== false,
-          autoDispatchEnabled: raw.autoDispatchEnabled !== false,
-          maxAutoRevisions:
-            typeof raw.maxAutoRevisions === 'number'
-              ? Math.min(3, Math.max(0, Math.round(raw.maxAutoRevisions)))
-              : 1,
-          defaultPriority:
-            raw.defaultPriority === 'low' ||
-            raw.defaultPriority === 'medium' ||
-            raw.defaultPriority === 'high'
-              ? raw.defaultPriority
-              : 'medium',
-          disabledActors: Array.isArray(raw.disabledActors) ? raw.disabledActors : [],
-          chiefCustomGuidance: typeof raw.chiefCustomGuidance === 'string' ? raw.chiefCustomGuidance : '',
-          chiefModel:
-            typeof raw.chiefModel === 'string' && ALLOWED_MODELS.includes(raw.chiefModel as ModelId)
-              ? (raw.chiefModel as ModelId)
-              : 'gemini-helium',
-          workerModel:
-            typeof raw.workerModel === 'string' && ALLOWED_MODELS.includes(raw.workerModel as ModelId)
-              ? (raw.workerModel as ModelId)
-              : 'gemini-helium',
-        });
-      },
-      (error) => {
-        console.error(`Firestore listener error (${settingsPath}):`, error);
-        pushToast('error', 'Could not sync workspace settings.');
-      },
-    );
-
-    const agentsPath = `users/${uid}/agents`;
-    const unsubAgents = onSnapshot(
-      query(collection(db, 'users', uid, 'agents'), where('ownerId', '==', uid), limit(10)),
-      (snap) => {
-        const next: Partial<Record<ActorId, AgentOverrideDTO>> = {};
-        for (const d of snap.docs) {
-          const raw = d.data() as Partial<StoredAgentOverride>;
-          const actorId = raw.actorId;
-          if (
-            actorId !== 'elena' &&
-            actorId !== 'sora' &&
-            actorId !== 'marcus' &&
-            actorId !== 'devon' &&
-            actorId !== 'nadia'
-          ) {
-            continue;
-          }
-          const rawModel = raw.model;
-          const safeModel: AgentModelOverride =
-            rawModel === 'default' ||
-            (typeof rawModel === 'string' && ALLOWED_MODELS.includes(rawModel as ModelId))
-              ? (rawModel as AgentModelOverride)
-              : 'default';
-          next[actorId] = {
-            actorId,
-            role: typeof raw.role === 'string' && raw.role.trim() ? raw.role : ACTOR_ROSTER[actorId].role,
-            specialty: typeof raw.specialty === 'string' ? raw.specialty : ACTOR_ROSTER[actorId].specialty,
-            instructions: typeof raw.instructions === 'string' ? raw.instructions : '',
-            model: safeModel,
+    let source: EventSource | null = null;
+    try {
+      source = new EventSource('/api/board/events', { withCredentials: true });
+      source.onmessage = (ev) => {
+        try {
+          const parsed = JSON.parse(ev.data) as {
+            type?: string;
+            event?: { type?: string; taskId?: string };
           };
+          if (parsed.type === 'board_event') {
+            const taskId = parsed.event?.taskId;
+            if (parsed.event?.type === 'task_log_added' && taskId) {
+              bumpTaskLogRefresh(taskId);
+            }
+            if (refreshTimerRef.current !== null) {
+              window.clearTimeout(refreshTimerRef.current);
+            }
+            refreshTimerRef.current = window.setTimeout(() => {
+              refreshTimerRef.current = null;
+              void refreshBoard();
+            }, 120);
+          }
+        } catch {
+          // ignore malformed event
         }
-        setAgentOverrides(next);
-      },
-      (error) => {
-        console.error(`Firestore listener error (${agentsPath}):`, error);
-        pushToast('error', 'Could not sync agent overrides.');
-      },
-    );
-
-    const connectorsPath = `users/${uid}/mcpConnectors`;
-    const unsubConnectors = onSnapshot(
-      query(
-        collection(db, 'users', uid, 'mcpConnectors'),
-        where('ownerId', '==', uid),
-        limit(MCP_VALIDATION_LIMITS.maxConnectorsPerUser),
-      ),
-      (snap) => {
-        const rows: StoredMcpConnector[] = snap.docs
-          .map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<StoredMcpConnector, 'id'>),
-          }))
-          .sort((a, b) => a.name.localeCompare(b.name));
-        setMcpConnectors(rows);
-      },
-      (error) => {
-        console.error(`Firestore listener error (${connectorsPath}):`, error);
-        pushToast('error', 'Could not sync MCP connectors.');
-      },
-    );
+      };
+    } catch {
+      // EventSource not available
+    }
 
     return () => {
-      active = false;
-      unsubTasks();
-      unsubMsgs();
-      unsubSettings();
-      unsubAgents();
-      unsubConnectors();
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
+      source?.close();
     };
-  }, [authReady, uid, user, pushToast]);
+  }, [authReady, uid, refreshBoard, bumpTaskLogRefresh]);
 
-  const signInWithGoogle = useCallback(async () => {
-    if (user) return true;
+  const loginLocal = useCallback(async (email: string, password: string) => {
     setSigningIn(true);
     setAuthError(null);
     try {
-      await signInWithPopup(auth, googleProvider);
+      const nextUser = await loginLocalAccount({ email, password });
+      setUser(nextUser);
+      setProfile({
+        ownerId: nextUser.uid,
+        displayName: nextUser.displayName,
+        seeded: false,
+        createdAt: null,
+        updatedAt: null,
+      });
+      setHasUsers(true);
+      setDatabaseReady(true);
       return true;
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Google sign-in failed.');
+      setAuthError(err instanceof Error ? err.message : 'Sign-in failed.');
       return false;
     } finally {
       setSigningIn(false);
     }
-  }, [user]);
-
-  const signOutUser = useCallback(async () => {
-    await signOut(auth);
   }, []);
 
-  const getIdToken = useCallback(async () => {
-    if (!user) throw new Error('Not signed in.');
-    return user.getIdToken();
-  }, [user]);
+  const registerLocal = useCallback(
+    async (email: string, displayName: string, password: string) => {
+      setSigningIn(true);
+      setAuthError(null);
+      try {
+        const nextUser = await registerLocalAccount({ email, displayName, password });
+        setUser(nextUser);
+        setProfile({
+          ownerId: nextUser.uid,
+          displayName: nextUser.displayName,
+          seeded: false,
+          createdAt: null,
+          updatedAt: null,
+        });
+        setHasUsers(true);
+        setDatabaseReady(true);
+        return true;
+      } catch (err) {
+        setAuthError(err instanceof Error ? err.message : 'Account registration failed.');
+        return false;
+      } finally {
+        setSigningIn(false);
+      }
+    },
+    [],
+  );
+
+  const signOutUser = useCallback(async () => {
+    await logoutLocalAccount().catch(() => {});
+    setUser(null);
+    clearWorkspaceState();
+  }, [clearWorkspaceState]);
 
   const addBacklogTask = useCallback(
     async (data: { title: string; description: string; priority: PriorityLevel }) => {
@@ -397,19 +357,22 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
         liveStatus: 'Waiting for Chief of Staff triage',
         order: tasksRef.current.length + 1,
       });
+      await refreshBoard();
     },
-    [uid],
+    [uid, refreshBoard],
   );
 
   const loadSampleBoard = useCallback(async () => {
     if (!uid || seeding) return;
     setSeeding(true);
     try {
-      await seedSampleBoard(uid);
+      const snap = await seedSampleBoard(uid);
+      setTasks(snap.tasks);
+      setMessages(snap.messages);
       setProfile((prev) => (prev ? { ...prev, seeded: true } : prev));
-      pushToast('success', 'Loaded sample board.');
+      pushToast('success', 'Loaded starter board.');
     } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Could not load sample board.');
+      pushToast('error', err instanceof Error ? err.message : 'Could not load starter board.');
     } finally {
       setSeeding(false);
     }
@@ -456,66 +419,48 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       if (!uid) return;
       try {
         await updateTaskDetails(uid, taskId, updates);
+        await refreshBoard();
         bumpTaskLogRefresh(taskId);
       } catch (err) {
         pushToast('error', err instanceof Error ? err.message : 'Could not save card changes.');
         throw err;
       }
     },
-    [uid, bumpTaskLogRefresh, pushToast],
+    [uid, refreshBoard, bumpTaskLogRefresh, pushToast],
   );
 
   const deleteTask = useCallback(
     async (taskId: string) => {
-      if (!uid || !user) return;
+      if (!uid) return;
       try {
         await deleteTaskDoc(uid, taskId);
-        try {
-          const token = await user.getIdToken();
-          await fetch(`/api/workspace/${encodeURIComponent(taskId)}`, {
-            method: 'DELETE',
-            headers: { Authorization: `Bearer ${token}` },
-          });
-        } catch {
-          // best-effort sandbox cleanup
-        }
+        setTasks((prev) => prev.filter((t) => t.id !== taskId));
         pushToast('success', 'Card deleted.');
       } catch (err) {
         pushToast('error', err instanceof Error ? err.message : 'Could not delete card.');
         throw err;
       }
     },
-    [uid, user, pushToast],
+    [uid, pushToast],
   );
 
   const clearDoneTasks = useCallback(async () => {
-    if (!uid || !user) return;
+    if (!uid) return;
     const doneTasks = tasksRef.current.filter((t) => t.column === 'done');
-    const token = await user.getIdToken();
     for (const doneTask of doneTasks) {
       await deleteTaskDoc(uid, doneTask.id);
-      try {
-        await fetch(`/api/workspace/${encodeURIComponent(doneTask.id)}`, {
-          method: 'DELETE',
-          headers: { Authorization: `Bearer ${token}` },
-        });
-      } catch {
-        // best-effort sandbox cleanup
-      }
     }
-  }, [uid, user]);
+    await refreshBoard();
+  }, [uid, refreshBoard]);
 
   const saveSettings = useCallback(
     async (nextDisplayName: string, nextSettings: WorkspaceSettingsDTO) => {
       if (!uid) return;
       await saveWorkspaceSettings(uid, nextSettings);
-      if (nextDisplayName !== (profile?.displayName || '')) {
-        await updateProfileDisplayName(uid, nextDisplayName);
-        setProfile((prev) => (prev ? { ...prev, displayName: nextDisplayName } : prev));
-      }
+      setProfile((prev) => (prev ? { ...prev, displayName: nextDisplayName } : prev));
       setWorkspaceSettings(nextSettings);
     },
-    [uid, profile?.displayName],
+    [uid],
   );
 
   const saveOverride = useCallback(
@@ -544,37 +489,47 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
     async (connector: McpConnectorDTO) => {
       if (!uid) return;
       await saveMcpConnector(uid, connector);
+      await refreshBoard();
     },
-    [uid],
+    [uid, refreshBoard],
   );
 
   const toggleConnectorEnabled = useCallback(
     async (connectorId: string, enabled: boolean) => {
       if (!uid) return;
-      await toggleMcpConnectorEnabled(uid, connectorId, enabled);
+      const existing = mcpConnectorsRef.current.find((c) => c.id === connectorId);
+      if (!existing) return;
+      await toggleMcpConnectorEnabled(uid, existing, enabled);
+      await refreshBoard();
     },
-    [uid],
+    [uid, refreshBoard],
   );
 
   const updateConnectorScope = useCallback(
     async (connectorId: string, agentScopeMode: McpAgentScopeMode, scopedActors: ActorId[]) => {
       if (!uid) return;
-      await updateMcpConnectorScope(uid, connectorId, agentScopeMode, scopedActors);
+      const existing = mcpConnectorsRef.current.find((c) => c.id === connectorId);
+      if (!existing) return;
+      await updateMcpConnectorScope(uid, existing, agentScopeMode, scopedActors);
+      await refreshBoard();
     },
-    [uid],
+    [uid, refreshBoard],
   );
 
   const removeConnector = useCallback(
     async (connectorId: string) => {
       if (!uid) return;
       await deleteMcpConnector(uid, connectorId);
+      await refreshBoard();
     },
-    [uid],
+    [uid, refreshBoard],
   );
 
   const seedBoard = useCallback(async () => {
     if (!uid) return;
-    await seedSampleBoard(uid);
+    const snap = await seedSampleBoard(uid);
+    setTasks(snap.tasks);
+    setMessages(snap.messages);
   }, [uid]);
 
   const exportWorkspace = useCallback(() => {
@@ -606,6 +561,9 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
   const value = useMemo<WorkspaceDataContextValue>(
     () => ({
       authReady,
+      authMode,
+      databaseReady,
+      hasUsers,
       user,
       uid,
       profile,
@@ -625,9 +583,11 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       agentOverridesRef,
       mcpConnectorsRef,
       bumpTaskLogRefresh,
-      signInWithGoogle,
+      refreshBoard,
+      refreshAuth,
+      loginLocal,
+      registerLocal,
       signOutUser,
-      getIdToken,
       addBacklogTask,
       loadSampleBoard,
       moveTask,
@@ -646,6 +606,9 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
     }),
     [
       authReady,
+      authMode,
+      databaseReady,
+      hasUsers,
       user,
       uid,
       profile,
@@ -661,9 +624,11 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
       seeding,
       taskLogRefreshMap,
       bumpTaskLogRefresh,
-      signInWithGoogle,
+      refreshBoard,
+      refreshAuth,
+      loginLocal,
+      registerLocal,
       signOutUser,
-      getIdToken,
       addBacklogTask,
       loadSampleBoard,
       moveTask,

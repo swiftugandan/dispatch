@@ -33,10 +33,10 @@ export function LandingPage({
   const primaryActionLabel = isSignedIn
     ? 'Open your workspace'
     : signingIn
-      ? 'Opening Google Sign-In…'
+      ? 'Opening workspace…'
       : 'Open your workspace';
 
-  const navActionLabel = isSignedIn ? 'Workspace' : signingIn ? 'Signing in…' : 'Sign in';
+  const navActionLabel = isSignedIn ? 'Workspace' : signingIn ? 'Opening…' : 'Open workspace';
 
   const revealInitial = prefersReducedMotion ? { opacity: 1, y: 0 } : { opacity: 0, y: 14 };
   const revealAnimate = { opacity: 1, y: 0 };
@@ -349,8 +349,9 @@ export function LandingPage({
                   Move from one-off prompts to a managed board.
                 </h2>
                 <p className="mt-4 text-[15.5px] leading-[1.65] tracking-[0.01em] text-[#D1D5DB] max-w-[48ch]">
-                  Sign in with Google to open your private Dispatch workspace. Elena and her four
-                  specialists are ready for your first brief.
+                  Open your 100% local Dispatch workspace backed by PostgreSQL, Temporal, Redis,
+                  MinIO, and unkernel. Elena and her four specialists are ready for your first
+                  brief.
                 </p>
               </div>
 
@@ -374,7 +375,7 @@ export function LandingPage({
                   >
                     swiftugandan/dispatch
                   </a>{' '}
-                  · Private per-user Firestore workspace
+                  · 100% local PostgreSQL & Temporal stack
                 </p>
               </div>
             </div>
