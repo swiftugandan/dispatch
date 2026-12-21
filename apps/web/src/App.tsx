@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useState, type RefObject } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { LogOut, MessageSquare, PanelRightOpen, Plus, Settings } from 'lucide-react';
 import { ActorStage } from './components/ActorStage';
 import { ChiefDock } from './components/ChiefDock';
@@ -289,6 +289,18 @@ function WorkspaceShell() {
     );
   };
 
+  // Opening /workspace directly (for example after a refresh) while signed out: sign in
+  // automatically in local_owner mode, otherwise prompt. This runs once per page load, so a
+  // later sign out does not reopen the dialog.
+  const autoSignInAttemptedRef = useRef(false);
+  const needsSignInOnLoad = !ui.showLanding && data.authReady && !data.user;
+  useEffect(() => {
+    if (!needsSignInOnLoad || autoSignInAttemptedRef.current) return;
+    autoSignInAttemptedRef.current = true;
+    handleOpenWorkspaceClick().catch(() => setAuthModalOpen(true));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [needsSignInOnLoad]);
+
   if (!data.authReady) {
     return (
       <div className="min-h-screen bg-[#F6F7F8] flex items-center justify-center">
@@ -312,7 +324,11 @@ function WorkspaceShell() {
           hasUsers={data.hasUsers}
           signingIn={data.signingIn}
           authError={data.authError}
-          onClose={() => setAuthModalOpen(false)}
+          onClose={() => {
+            setAuthModalOpen(false);
+            // Dismissing sign-in leaves the workspace route; go back to the landing page.
+            ui.setShowLanding(true, { replace: true });
+          }}
           onLogin={async (email, password) => {
             const ok = await data.loginLocal(email, password);
             if (ok) ui.setShowLanding(false);
@@ -406,7 +422,10 @@ function WorkspaceShell() {
           {data.authMode === 'local_password' && (
             <button
               type="button"
-              onClick={() => void data.signOutUser()}
+              onClick={() => {
+                void data.signOutUser();
+                ui.setShowLanding(true);
+              }}
               aria-label="Sign out"
               title="Sign out"
               className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 text-[#6B7280] hover:text-[#111318] hover:bg-[#F3F4F6] rounded-lg transition-colors shrink-0 cursor-pointer"
