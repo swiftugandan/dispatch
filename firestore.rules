@@ -1,0 +1,307 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Shared Security Primitives ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidCode(code) {
+      return code is string && code.size() >= 1 && code.size() <= 16 && code.matches('^[A-Z0-9_\\-]+$');
+    }
+
+    // --- Entity Validation Blueprints (no resource/diff inside helpers) ---
+    function isValidProfile(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 80
+        && data.seeded is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTask(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && isValidCode(data.code)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 140
+        && data.description is string
+        && data.description.size() <= 2000
+        && data.column is string
+        && data.column in ['backlog', 'assigned', 'in_progress', 'in_review', 'done']
+        && data.priority is string
+        && data.priority in ['low', 'medium', 'high']
+        && data.assigneeId is string
+        && data.assigneeId in ['none', 'sora', 'marcus', 'devon', 'nadia']
+        && data.liveStatus is string
+        && data.liveStatus.size() <= 200
+        && data.deliverable is string
+        && data.deliverable.size() <= 25000
+        && data.chiefNotes is string
+        && data.chiefNotes.size() <= 4000
+        && data.revisionCount is int
+        && data.revisionCount >= 0
+        && data.revisionCount <= 100
+        && (data.order is int || data.order is float)
+        && data.order >= -1000000
+        && data.order <= 1000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTaskLog(data, userId, taskId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.taskId is string
+        && data.taskId == taskId
+        && isValidId(data.taskId)
+        && data.actorId is string
+        && data.actorId in ['elena', 'sora', 'marcus', 'devon', 'nadia']
+        && data.kind is string
+        && data.kind in ['assignment', 'tool', 'status', 'review', 'output', 'error']
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 140
+        && data.detail is string
+        && data.detail.size() <= 4000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidChiefMessage(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.role is string
+        && data.role in ['human', 'chief']
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 16000
+        && data.actions is list
+        && data.actions.size() <= 16
+        && (data.actions.size() == 0 || (data.actions[0] is string && data.actions[0].size() <= 200))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCheckpointMeta(data, userId, sessionKey) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.sessionKey is string
+        && data.sessionKey == sessionKey
+        && isValidId(data.sessionKey)
+        && data.totalChunks is int
+        && data.totalChunks >= 0
+        && data.totalChunks <= 20
+        && data.byteLength is int
+        && data.byteLength >= 0
+        && data.byteLength <= 4500000
+        && data.model is string
+        && data.model.size() >= 1
+        && data.model.size() <= 100
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCheckpointChunk(data, userId, sessionKey) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.sessionKey is string
+        && data.sessionKey == sessionKey
+        && isValidId(data.sessionKey)
+        && data.index is int
+        && data.index >= 0
+        && data.index < 20
+        && data.data is string
+        && data.data.size() <= 450000;
+    }
+
+    // --- User Profile & Seed Sentinel ---
+    match /users/{userId}/profile/{docId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(docId);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(docId)
+        && isValidProfile(incoming(), userId)
+        && incoming().keys().hasAll(['ownerId', 'displayName', 'seeded', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'displayName', 'seeded', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(docId)
+        && isValidProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['seeded', 'updatedAt'])
+        );
+      allow delete: if false;
+    }
+
+    // --- Kanban Tasks ---
+    match /users/{userId}/tasks/{taskId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(taskId);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(taskId)
+        && isValidTask(incoming(), userId)
+        && incoming().keys().hasAll([
+          'ownerId', 'code', 'title', 'description', 'column', 'priority',
+          'assigneeId', 'liveStatus', 'deliverable', 'chiefNotes',
+          'revisionCount', 'order', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'code', 'title', 'description', 'column', 'priority',
+          'assigneeId', 'liveStatus', 'deliverable', 'chiefNotes',
+          'revisionCount', 'order', 'createdAt', 'updatedAt'
+        ])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(taskId)
+        && isValidTask(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().code == existing().code
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Edit card details
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'priority', 'updatedAt']) ||
+          // Action: Reorder / move column
+          incoming().diff(existing()).affectedKeys().hasOnly(['column', 'order', 'liveStatus', 'updatedAt']) ||
+          // Action: Chief of Staff assignment / dispatch
+          incoming().diff(existing()).affectedKeys().hasOnly(['column', 'assigneeId', 'chiefNotes', 'liveStatus', 'order', 'revisionCount', 'updatedAt']) ||
+          // Action: Agent actor progress and deliverable update
+          incoming().diff(existing()).affectedKeys().hasOnly(['column', 'liveStatus', 'deliverable', 'updatedAt']) ||
+          // Action: Chief of Staff review outcome
+          incoming().diff(existing()).affectedKeys().hasOnly(['column', 'chiefNotes', 'liveStatus', 'revisionCount', 'assigneeId', 'updatedAt'])
+        );
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(taskId);
+
+      // --- Task Logs (Activity & Tool Trace) ---
+      match /logs/{logId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(taskId) && isValidId(logId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(taskId)
+          && isValidId(logId)
+          && isValidTaskLog(incoming(), userId, taskId)
+          && incoming().keys().hasAll(['ownerId', 'taskId', 'actorId', 'kind', 'title', 'detail', 'createdAt'])
+          && incoming().keys().hasOnly(['ownerId', 'taskId', 'actorId', 'kind', 'title', 'detail', 'createdAt'])
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId)/tasks/$(taskId))
+          && get(/databases/$(database)/documents/users/$(userId)/tasks/$(taskId)).data.ownerId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(taskId) && isValidId(logId);
+      }
+    }
+
+    // --- Chief of Staff Conversation Messages ---
+    match /users/{userId}/messages/{messageId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(messageId);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(messageId)
+        && isValidChiefMessage(incoming(), userId)
+        && incoming().keys().hasAll(['ownerId', 'role', 'content', 'actions', 'createdAt'])
+        && incoming().keys().hasOnly(['ownerId', 'role', 'content', 'actions', 'createdAt'])
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(messageId);
+    }
+
+    // --- Chunked libfx Session Checkpoints ---
+    match /users/{userId}/checkpoints/{sessionKey} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(sessionKey);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(sessionKey)
+        && isValidCheckpointMeta(incoming(), userId, sessionKey)
+        && incoming().keys().hasAll(['ownerId', 'sessionKey', 'totalChunks', 'byteLength', 'model', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'sessionKey', 'totalChunks', 'byteLength', 'model', 'updatedAt'])
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(sessionKey)
+        && isValidCheckpointMeta(incoming(), userId, sessionKey)
+        && incoming().ownerId == existing().ownerId
+        && incoming().sessionKey == existing().sessionKey
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['totalChunks', 'byteLength', 'model', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(sessionKey);
+
+      match /chunks/{chunkId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(sessionKey) && isValidId(chunkId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(sessionKey)
+          && isValidId(chunkId)
+          && isValidCheckpointChunk(incoming(), userId, sessionKey)
+          && incoming().keys().hasAll(['ownerId', 'sessionKey', 'index', 'data'])
+          && incoming().keys().hasOnly(['ownerId', 'sessionKey', 'index', 'data'])
+          && exists(/databases/$(database)/documents/users/$(userId)/checkpoints/$(sessionKey))
+          && get(/databases/$(database)/documents/users/$(userId)/checkpoints/$(sessionKey)).data.ownerId == request.auth.uid;
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(sessionKey)
+          && isValidId(chunkId)
+          && isValidCheckpointChunk(incoming(), userId, sessionKey)
+          && incoming().ownerId == existing().ownerId
+          && incoming().sessionKey == existing().sessionKey
+          && incoming().index == existing().index
+          && incoming().diff(existing()).affectedKeys().hasOnly(['data'])
+          && exists(/databases/$(database)/documents/users/$(userId)/checkpoints/$(sessionKey))
+          && get(/databases/$(database)/documents/users/$(userId)/checkpoints/$(sessionKey)).data.ownerId == request.auth.uid;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(sessionKey) && isValidId(chunkId);
+      }
+    }
+  }
+}
