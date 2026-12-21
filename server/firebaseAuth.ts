@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { Request, Response, NextFunction } from 'express';
+import { sendApiError } from './http/errors.ts';
 
 const GOOGLE_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
@@ -162,11 +163,11 @@ export async function requireFirebaseAuth(
   try {
     const user = await extractVerifiedUser(req);
     if (!user) {
-      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      sendApiError(res, 401, 'UNAUTHORIZED', 'Authentication required.');
       return;
     }
     if (!user.emailVerified) {
-      res.status(403).json({ ok: false, error: 'Verified email address required.' });
+      sendApiError(res, 403, 'EMAIL_UNVERIFIED', 'Verified email address required.');
       return;
     }
     req.firebaseUser = user;
@@ -176,9 +177,6 @@ export async function requireFirebaseAuth(
     const safeMsg = SAFE_AUTH_ERROR_PREFIXES.some((prefix) => raw.startsWith(prefix))
       ? raw
       : 'Invalid authentication token.';
-    res.status(401).json({
-      ok: false,
-      error: safeMsg,
-    });
+    sendApiError(res, 401, 'INVALID_TOKEN', safeMsg);
   }
 }

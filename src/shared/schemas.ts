@@ -2,22 +2,25 @@ import { z } from 'zod';
 import {
   ALLOWED_MODELS,
   COLUMN_ORDER,
-  MCP_VALIDATION_LIMITS,
   VALIDATION_LIMITS,
   WORKER_IDS,
   type ActorId,
   type ColumnId,
-  type McpApprovalAction,
-  type McpAuthType,
   type ModelId,
   type PriorityLevel,
   type WorkerActorId,
-} from './types.ts';
+} from './domain.ts';
+import {
+  MCP_VALIDATION_LIMITS,
+  type McpApprovalAction,
+  type McpAuthType,
+  type McpOAuthRegistrationMode,
+} from './mcp.ts';
 
 export const ALL_ACTOR_IDS = ['elena', ...WORKER_IDS] as const satisfies readonly ActorId[];
 export const VALID_MCP_AUTH_TYPES = ['none', 'bearer', 'headers', 'oauth'] as const satisfies readonly McpAuthType[];
 export const VALID_MCP_WRITE_POLICIES = ['confirm', 'block', 'allow'] as const;
-export const VALID_MCP_REG_MODES = ['none', 'cimd', 'dcr', 'manual'] as const;
+export const VALID_MCP_REG_MODES = ['none', 'cimd', 'dcr', 'manual'] as const satisfies readonly McpOAuthRegistrationMode[];
 export const VALID_MCP_APPROVAL_ACTIONS = [
   'approve_once',
   'approve_turn',
@@ -60,8 +63,13 @@ export const taskIdParamSchema = z
 
 // --- MCP API Request Schemas ---
 
+export const mcpStatusConnectorItemSchema = z.object({
+  id: connectorIdSchema,
+  authType: mcpAuthTypeSchema,
+});
+
 export const mcpStatusRequestSchema = z.object({
-  connectors: z.array(z.unknown()).max(40).optional().default([]),
+  connectors: z.array(mcpStatusConnectorItemSchema).max(40).optional().default([]),
 });
 
 export const mcpCredentialsRequestSchema = z
@@ -148,17 +156,30 @@ export const mcpOAuthStartRequestSchema = z.object({
   oauthClientSecret: z.string().max(2048).optional().default(''),
   oauthScope: z.string().max(MCP_VALIDATION_LIMITS.scopeMax).optional().default(''),
   extraScopes: z.string().max(MCP_VALIDATION_LIMITS.scopeMax).optional().default(''),
-  oauthRegistrationMode: z.unknown().optional(),
+  oauthRegistrationMode: mcpRegistrationModeSchema.optional(),
 });
 
 export const mcpOAuthDisconnectRequestSchema = z.object({
   connectorId: connectorIdSchema,
 });
 
+export const mcpDiscoverConnectorInputSchema = z
+  .object({
+    id: connectorIdSchema,
+    url: z
+      .string()
+      .trim()
+      .min(1, 'Valid https:// MCP connector payload is required.')
+      .max(MCP_VALIDATION_LIMITS.urlMax)
+      .refine((val) => val.startsWith('https://'), {
+        message: 'Valid https:// MCP connector payload is required.',
+      }),
+    authType: mcpAuthTypeSchema.optional().default('none'),
+  })
+  .passthrough();
+
 export const mcpDiscoverRequestSchema = z.object({
-  connector: z.record(z.string(), z.unknown(), {
-    error: 'Valid https:// MCP connector payload is required.',
-  }),
+  connector: mcpDiscoverConnectorInputSchema,
 });
 
 export const mcpApprovalRequestSchema = z.object({
@@ -174,18 +195,30 @@ export const steerAgentRequestSchema = z.object({
   guidance: z.string().trim().min(1, 'taskId and guidance are required.').max(1200),
 });
 
-export const chiefChatRequestSchema = z.object({
-  message: z.string().max(8000).optional().default(''),
-  kind: z.enum(['human', 'worker_report']).optional(),
-  reports: z.array(z.record(z.string(), z.unknown())).max(8).optional().default([]),
-  tasks: z.array(z.unknown()).optional().default([]),
-  checkpoint: z.string().nullable().optional(),
-  lastBoardHash: z.string().max(64).optional().default(''),
-  lastDateKey: z.string().max(32).optional().default(''),
-  settings: z.record(z.string(), z.unknown()).optional(),
-  agentOverrides: z.record(z.string(), z.unknown()).optional(),
-  mcpConnectors: z.array(z.unknown()).optional().default([]),
-});
+export const chiefChatRequestSchema = z
+  .object({
+    message: z.string().max(8000).optional().default(''),
+    kind: z.enum(['human', 'worker_report']).optional(),
+    reports: z.array(z.record(z.string(), z.unknown())).max(8).optional().default([]),
+    tasks: z.array(z.unknown()).optional().default([]),
+    checkpoint: z.string().nullable().optional(),
+    lastBoardHash: z.string().max(64).optional().default(''),
+    lastDateKey: z.string().max(32).optional().default(''),
+    settings: z.record(z.string(), z.unknown()).optional(),
+    agentOverrides: z.record(z.string(), z.unknown()).optional(),
+    mcpConnectors: z.array(z.unknown()).optional().default([]),
+  })
+  .superRefine((data, ctx) => {
+    const trimmed = data.message.trim();
+    const isWorkerReport = data.kind === 'worker_report';
+    if (!trimmed && (!isWorkerReport || data.reports.length === 0)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['message'],
+        message: 'Message cannot be empty.',
+      });
+    }
+  });
 
 export const agentRunRequestSchema = z.object({
   task: z
@@ -196,7 +229,7 @@ export const agentRunRequestSchema = z.object({
   actorId: workerActorIdSchema,
   boardTasks: z.array(z.unknown()).optional().default([]),
   checkpoint: z.string().nullable().optional(),
-  model: z.unknown().optional(),
+  model: z.union([modelIdSchema, z.literal('default'), z.string().max(64)]).optional(),
   agentOverrides: z.record(z.string(), z.unknown()).optional(),
   mcpConnectors: z.array(z.unknown()).optional().default([]),
 });
@@ -208,7 +241,7 @@ export const workspaceTaskParamsSchema = z.object({
 });
 
 export const workspaceFileQuerySchema = z.object({
-  path: z.string().min(1, 'File path is required.').max(240),
+  path: z.string().trim().min(1, 'File path is required.').max(240),
 });
 
 // Re-export limits for convenience in server & client modules

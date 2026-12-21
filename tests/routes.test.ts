@@ -127,9 +127,20 @@ describe('Express API route integration', () => {
     assert.match(text, /Invalid or expired OAuth state/);
   });
 
-  it('blocks unauthenticated requests on default requireFirebaseAuth', async () => {
-    const resp = await fetch(`${unauthServer.baseUrl}/api/admin/status`);
-    assert.equal(resp.status, 401);
+  it('blocks unauthenticated and malformed tokens on default requireFirebaseAuth with structured codes', async () => {
+    const noTokenResp = await fetch(`${unauthServer.baseUrl}/api/admin/status`);
+    assert.equal(noTokenResp.status, 401);
+    const noTokenBody = (await noTokenResp.json()) as { ok: boolean; code: string };
+    assert.equal(noTokenBody.ok, false);
+    assert.equal(noTokenBody.code, 'UNAUTHORIZED');
+
+    const badTokenResp = await fetch(`${unauthServer.baseUrl}/api/admin/status`, {
+      headers: { Authorization: 'Bearer not-a-jwt' },
+    });
+    assert.equal(badTokenResp.status, 401);
+    const badTokenBody = (await badTokenResp.json()) as { ok: boolean; code: string };
+    assert.equal(badTokenBody.ok, false);
+    assert.equal(badTokenBody.code, 'INVALID_TOKEN');
   });
 
   it('returns tenant-isolated admin status for member vs admin', async () => {
@@ -405,12 +416,15 @@ describe('Express API route integration', () => {
     });
     assert.equal(missingPathResp.status, 400);
 
-    // Path traversal blocked
+    // Path traversal blocked with 400 INVALID_WORKSPACE_PATH
     const traversalResp = await fetch(
       `${server.baseUrl}/api/workspace/${taskId}/file?path=../../etc/passwd`,
       { headers: { Authorization: 'Bearer member-token' } },
     );
-    assert.equal(traversalResp.status, 404);
+    assert.equal(traversalResp.status, 400);
+    const traversalBody = (await traversalResp.json()) as { ok: boolean; code: string };
+    assert.equal(traversalBody.ok, false);
+    assert.equal(traversalBody.code, 'INVALID_WORKSPACE_PATH');
 
     // Delete workspace
     const delResp = await fetch(`${server.baseUrl}/api/workspace/${taskId}`, {
@@ -454,5 +468,159 @@ describe('Express API route integration', () => {
     } finally {
       await rlServer.close();
     }
+  });
+
+  it('validates /api/chief/chat empty payloads and /api/agent/run concurrency & actor bounds', async () => {
+    const emptyChief = await fetch(`${server.baseUrl}/api/chief/chat`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer member-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ message: '   ' }),
+    });
+    assert.equal(emptyChief.status, 400);
+    const emptyChiefBody = (await emptyChief.json()) as { ok: boolean; code: string };
+    assert.equal(emptyChiefBody.code, 'VALIDATION_ERROR');
+
+    const badActorRun = await fetch(`${server.baseUrl}/api/agent/run`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer member-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ task: { id: 'task-bad-actor' }, actorId: 'elena' }),
+    });
+    assert.equal(badActorRun.status, 400);
+
+    const fakeTurn = { steer: () => {} } as unknown as import('libfx/node').FxEngineTurn;
+    activeTurns.set({
+      ownerId: 'user-member',
+      taskId: 'task-dup-1',
+      actorId: 'sora',
+      turn: fakeTurn,
+      startedAt: Date.now(),
+    });
+    try {
+      const dupResp = await fetch(`${server.baseUrl}/api/agent/run`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer member-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ task: { id: 'task-dup-1' }, actorId: 'sora' }),
+      });
+      assert.equal(dupResp.status, 409);
+      const dupBody = (await dupResp.json()) as { code: string };
+      assert.equal(dupBody.code, 'TASK_ALREADY_RUNNING');
+
+      // Fill up to max 4 concurrent workers
+      for (const extraId of ['task-dup-2', 'task-dup-3', 'task-dup-4']) {
+        activeTurns.set({
+          ownerId: 'user-member',
+          taskId: extraId,
+          actorId: 'devon',
+          turn: fakeTurn,
+          startedAt: Date.now(),
+        });
+      }
+      const capResp = await fetch(`${server.baseUrl}/api/agent/run`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer member-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ task: { id: 'task-dup-5' }, actorId: 'nadia' }),
+      });
+      assert.equal(capResp.status, 429);
+      const capBody = (await capResp.json()) as { code: string };
+      assert.equal(capBody.code, 'CONCURRENCY_LIMIT_REACHED');
+    } finally {
+      for (const id of ['task-dup-1', 'task-dup-2', 'task-dup-3', 'task-dup-4']) {
+        activeTurns.deleteIfSame('user-member', id, fakeTurn);
+      }
+    }
+  });
+
+  it('steers an active turn for its owner while blocking cross-tenant steering', async () => {
+    const steeredMessages: string[] = [];
+    const fakeTurn = {
+      steer: (msg: string) => steeredMessages.push(msg),
+    } as unknown as import('libfx/node').FxEngineTurn;
+    activeTurns.set({
+      ownerId: 'user-member',
+      taskId: 'task-steer-1',
+      actorId: 'marcus',
+      turn: fakeTurn,
+      startedAt: Date.now(),
+    });
+    try {
+      const okResp = await fetch(`${server.baseUrl}/api/agent/steer`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer member-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ taskId: 'task-steer-1', guidance: 'Include cost estimates' }),
+      });
+      assert.equal(okResp.status, 200);
+      assert.deepEqual(steeredMessages, ['Include cost estimates']);
+
+      const crossTenantResp = await fetch(`${server.baseUrl}/api/agent/steer`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer admin-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ taskId: 'task-steer-1', guidance: 'Hijack attempt' }),
+      });
+      assert.equal(crossTenantResp.status, 404);
+      const crossBody = (await crossTenantResp.json()) as { code: string };
+      assert.equal(crossBody.code, 'ACTIVE_TURN_NOT_FOUND');
+    } finally {
+      activeTurns.deleteIfSame('user-member', 'task-steer-1', fakeTurn);
+    }
+  });
+
+  it('validates /api/mcp/discover and blocks loopback SSRF targets, and supports oauth disconnect', async () => {
+    const badProto = await fetch(`${server.baseUrl}/api/mcp/discover`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer member-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        connector: { id: 'conn_ssrf', url: 'http://example.com/mcp', authType: 'none' },
+      }),
+    });
+    assert.equal(badProto.status, 400);
+    const badProtoBody = (await badProto.json()) as { code: string };
+    assert.equal(badProtoBody.code, 'VALIDATION_ERROR');
+
+    const loopbackResp = await fetch(`${server.baseUrl}/api/mcp/discover`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer member-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        connector: { id: 'conn_ssrf', url: 'https://127.0.0.1/mcp', authType: 'none' },
+      }),
+    });
+    assert.equal(loopbackResp.status, 400);
+    const loopbackBody = (await loopbackResp.json()) as { code: string };
+    assert.equal(loopbackBody.code, 'INVALID_CONNECTOR');
+
+    const disconnectResp = await fetch(`${server.baseUrl}/api/mcp/oauth/disconnect`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer member-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ connectorId: 'conn_ssrf' }),
+    });
+    assert.equal(disconnectResp.status, 200);
+    const disconnectBody = (await disconnectResp.json()) as { ok: boolean };
+    assert.equal(disconnectBody.ok, true);
   });
 });

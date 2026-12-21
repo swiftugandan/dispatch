@@ -6,7 +6,6 @@ import {
   type McpConnectorRuntimeStatus,
 } from '../../src/shared/types.ts';
 import {
-  VALID_MCP_REG_MODES,
   mcpApprovalRequestSchema,
   mcpCredentialsRequestSchema,
   mcpDiscoverRequestSchema,
@@ -63,7 +62,7 @@ import {
   saveMcpCredentials,
   summarizeMcpCredentialStatus,
 } from '../mcpVault.ts';
-import { clampString, isValidMcpAuthType, normalizeMcpConnectors } from '../runtime/sse.ts';
+import { clampString, normalizeMcpConnectors } from '../runtime/sse.ts';
 import { assertSafePublicUrlSync } from '../urlSafety.ts';
 
 export interface McpRouterDeps {
@@ -168,15 +167,11 @@ export function createMcpRouter(deps: McpRouterDeps): Router {
     validateBody(mcpStatusRequestSchema),
     (req: AuthenticatedRequest, res: Response) => {
       const ownerId = req.firebaseUser!.uid;
-      const rawList = Array.isArray(req.body?.connectors) ? req.body.connectors.slice(0, 40) : [];
+      const rawList = (req.body as { connectors: Array<{ id: string; authType: McpConnectorDTO['authType'] }> }).connectors;
       const connectors: Record<string, McpConnectorRuntimeStatus> = {};
       for (const item of rawList) {
-        if (!item || typeof item !== 'object') continue;
-        const id = clampString((item as Record<string, unknown>).id, 128).trim();
-        const authTypeRaw = (item as Record<string, unknown>).authType;
-        if (!id || !/^[a-zA-Z0-9_-]+$/.test(id) || !isValidMcpAuthType(authTypeRaw)) continue;
-        const circuitUntil = getCircuitOpenUntil(ownerId, id);
-        connectors[id] = summarizeMcpCredentialStatus(ownerId, id, authTypeRaw, circuitUntil);
+        const circuitUntil = getCircuitOpenUntil(ownerId, item.id);
+        connectors[item.id] = summarizeMcpCredentialStatus(ownerId, item.id, item.authType, circuitUntil);
       }
       res.json({
         ok: true,
@@ -278,7 +273,7 @@ export function createMcpRouter(deps: McpRouterDeps): Router {
         oauthClientSecret,
         oauthScope,
         extraScopes,
-        oauthRegistrationMode: rawRegMode,
+        oauthRegistrationMode: existingRegistrationMode,
       } = req.body as {
         connectorId: string;
         url: string;
@@ -286,14 +281,8 @@ export function createMcpRouter(deps: McpRouterDeps): Router {
         oauthClientSecret: string;
         oauthScope: string;
         extraScopes: string;
-        oauthRegistrationMode?: unknown;
+        oauthRegistrationMode?: McpConnectorDTO['oauthRegistrationMode'];
       };
-
-      const existingRegistrationMode =
-        typeof rawRegMode === 'string' &&
-        (VALID_MCP_REG_MODES as readonly string[]).includes(rawRegMode)
-          ? (rawRegMode as McpConnectorDTO['oauthRegistrationMode'])
-          : undefined;
 
       try {
         assertSafePublicUrlSync(url);

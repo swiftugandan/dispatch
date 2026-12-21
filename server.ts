@@ -3,6 +3,9 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createApp } from './server/app.ts';
+import { clearPendingMcpApprovals } from './server/mcpGuard.ts';
+import { clearPendingMcpOAuthStates } from './server/mcpOAuth.ts';
+import { getVaultPersistenceMode } from './server/mcpVault.ts';
 import { cleanupAllSandboxProcesses } from './server/workspaceSandbox.ts';
 
 dotenv.config();
@@ -11,8 +14,22 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = 3000;
 
+function validateServerEnvironment(): void {
+  const warnings: string[] = [];
+  if (!process.env.GEMINI_API_KEY?.trim() && !process.env.API_KEY?.trim()) {
+    warnings.push('GEMINI_API_KEY is not set; agent execution routes will return configuration errors.');
+  }
+  if (getVaultPersistenceMode() !== 'encrypted_vault') {
+    warnings.push('MCP_VAULT_SECRET is not set; MCP credentials will use ephemeral session memory.');
+  }
+  for (const warning of warnings) {
+    console.warn(`[dispatch startup] ${warning}`);
+  }
+}
+
 async function startServer() {
-  const { app } = createApp();
+  validateServerEnvironment();
+  const { app, rateLimiter, activeTurns } = createApp();
 
   // Mount Vite middleware in dev, or serve dist in production
   const isProd = process.env.NODE_ENV === 'production';
@@ -52,6 +69,10 @@ async function startServer() {
   });
 
   const handleShutdown = () => {
+    clearPendingMcpApprovals('Server shutting down.');
+    clearPendingMcpOAuthStates();
+    activeTurns.clear();
+    rateLimiter.reset();
     cleanupAllSandboxProcesses();
     const forceTimer = setTimeout(() => process.exit(1), 5000);
     forceTimer.unref?.();
@@ -66,6 +87,8 @@ async function startServer() {
 }
 
 startServer().catch((err) => {
+  clearPendingMcpApprovals('Server startup failed.');
+  clearPendingMcpOAuthStates();
   cleanupAllSandboxProcesses();
   console.error('Failed to start server:', err);
   process.exit(1);

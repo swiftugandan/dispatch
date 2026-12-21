@@ -292,6 +292,15 @@ export function resolveMcpToolApproval(
   return true;
 }
 
+export function clearPendingMcpApprovals(reason = 'Server shutting down.'): void {
+  const entries = Array.from(pendingApprovals.values());
+  pendingApprovals.clear();
+  for (const entry of entries) {
+    clearTimeout(entry.timer);
+    entry.resolve({ action: 'deny', reason });
+  }
+}
+
 // --- Connector Auth Header Resolution ---
 
 export function buildConnectorAuthProvider(ownerId: string, connector: McpConnectorDTO) {

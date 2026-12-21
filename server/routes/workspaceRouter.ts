@@ -1,4 +1,4 @@
-import { Router, type RequestHandler, type Response } from 'express';
+import { Router, type Request, type RequestHandler, type Response } from 'express';
 import {
   workspaceFileQuerySchema,
   workspaceTaskParamsSchema,
@@ -23,6 +23,38 @@ export interface WorkspaceRouterDeps {
   rateLimiter: RateLimiter;
 }
 
+type ValidatedWorkspaceReq = AuthenticatedRequest & {
+  validatedParams?: { taskId: string };
+  validatedQuery?: { path: string };
+};
+
+const INVALID_PATH_PREFIXES = [
+  'Invalid task identifier',
+  'File path is required',
+  'Invalid path character',
+  'Use relative paths',
+  'Path traversal outside',
+  'Access outside the',
+];
+
+function workspaceReadErrorStatus(err: unknown): { status: number; code: string } {
+  const msg = err instanceof Error ? err.message : '';
+  if (INVALID_PATH_PREFIXES.some((prefix) => msg.startsWith(prefix))) {
+    return { status: 400, code: 'INVALID_WORKSPACE_PATH' };
+  }
+  return { status: 404, code: 'WORKSPACE_FILE_NOT_FOUND' };
+}
+
+function getValidatedTaskId(req: Request): string {
+  const vReq = req as ValidatedWorkspaceReq;
+  return vReq.validatedParams?.taskId ?? String(req.params.taskId ?? '');
+}
+
+function getValidatedPath(req: Request): string {
+  const vReq = req as ValidatedWorkspaceReq;
+  return vReq.validatedQuery?.path ?? (typeof req.query.path === 'string' ? req.query.path : '');
+}
+
 export function createWorkspaceRouter(deps: WorkspaceRouterDeps): Router {
   const router = Router();
   const workspaceLimit = createRateLimitMiddleware(deps.rateLimiter, {
@@ -40,7 +72,7 @@ export function createWorkspaceRouter(deps: WorkspaceRouterDeps): Router {
     (req: AuthenticatedRequest, res: Response) => {
       const ownerId = req.firebaseUser!.uid;
       try {
-        const listing = listWorkspaceFiles(ownerId, String(req.params.taskId ?? ''));
+        const listing = listWorkspaceFiles(ownerId, getValidatedTaskId(req));
         res.json(listing);
       } catch (err) {
         sendApiError(
@@ -62,17 +94,12 @@ export function createWorkspaceRouter(deps: WorkspaceRouterDeps): Router {
     (req: AuthenticatedRequest, res: Response) => {
       const ownerId = req.firebaseUser!.uid;
       try {
-        const relPath = typeof req.query.path === 'string' ? req.query.path : '';
-        const file = readWorkspaceFile(ownerId, String(req.params.taskId ?? ''), relPath);
+        const file = readWorkspaceFile(ownerId, getValidatedTaskId(req), getValidatedPath(req));
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.json(file);
       } catch (err) {
-        sendApiError(
-          res,
-          404,
-          'WORKSPACE_FILE_NOT_FOUND',
-          safeWorkspaceError(err, 'Workspace file could not be read.'),
-        );
+        const { status, code } = workspaceReadErrorStatus(err);
+        sendApiError(res, status, code, safeWorkspaceError(err, 'Workspace file could not be read.'));
       }
     },
   );
@@ -86,11 +113,10 @@ export function createWorkspaceRouter(deps: WorkspaceRouterDeps): Router {
     (req: AuthenticatedRequest, res: Response) => {
       const ownerId = req.firebaseUser!.uid;
       try {
-        const relPath = typeof req.query.path === 'string' ? req.query.path : '';
         const { filename, buffer } = readWorkspaceFileBuffer(
           ownerId,
-          String(req.params.taskId ?? ''),
-          relPath,
+          getValidatedTaskId(req),
+          getValidatedPath(req),
         );
         const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
         res.setHeader('Content-Type', 'application/octet-stream');
@@ -98,10 +124,11 @@ export function createWorkspaceRouter(deps: WorkspaceRouterDeps): Router {
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.send(buffer);
       } catch (err) {
+        const { status, code } = workspaceReadErrorStatus(err);
         sendApiError(
           res,
-          404,
-          'WORKSPACE_FILE_NOT_FOUND',
+          status,
+          code,
           safeWorkspaceError(err, 'Workspace file could not be downloaded.'),
         );
       }
@@ -116,7 +143,7 @@ export function createWorkspaceRouter(deps: WorkspaceRouterDeps): Router {
     (req: AuthenticatedRequest, res: Response) => {
       const ownerId = req.firebaseUser!.uid;
       try {
-        deleteTaskWorkspace(ownerId, String(req.params.taskId ?? ''));
+        deleteTaskWorkspace(ownerId, getValidatedTaskId(req));
         res.json({ ok: true });
       } catch (err) {
         sendApiError(

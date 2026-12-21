@@ -40,6 +40,11 @@ const globalOAuth = globalThis as typeof globalThis & {
 const pendingStates = (globalOAuth.__dispatchMcpOAuthStates ??= new Map());
 const refreshLocks = (globalOAuth.__dispatchMcpRefreshLocks ??= new Map());
 
+export function clearPendingMcpOAuthStates(): void {
+  pendingStates.clear();
+  refreshLocks.clear();
+}
+
 export function getAppUrl(): string {
   const raw = process.env['APP_URL'] || 'http://localhost:3000';
   return raw.replace(/\/+$/, '');

@@ -1,3 +1,5 @@
+import { buildApiClientError, parseJsonSafe } from './apiError';
+
 export function parseSseEventBlock(rawBlock: string): string | null {
   const dataLines: string[] = [];
   for (const rawLine of rawBlock.split(/\r?\n/)) {
@@ -27,14 +29,13 @@ export async function streamSsePost(
   });
 
   if (!response.ok || !response.body) {
-    let errText = `Request failed (${response.status})`;
-    try {
-      const json = await response.json();
-      if (json?.error || json?.message) errText = String(json.error || json.message);
-    } catch {
-      // keep default message
-    }
-    throw new Error(errText);
+    const json = await parseJsonSafe<{
+      error?: unknown;
+      message?: unknown;
+      code?: unknown;
+      details?: unknown;
+    }>(response);
+    throw buildApiClientError(response.status, json, `Request failed (${response.status})`);
   }
 
   const reader = response.body.getReader();

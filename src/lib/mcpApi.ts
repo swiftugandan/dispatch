@@ -7,6 +7,7 @@ import type {
   McpOAuthRegistrationMode,
   McpStatusResponse,
 } from '../shared/types';
+import { ApiClientError, buildApiClientError, parseJsonSafe } from './apiError';
 
 export function isTrustedOAuthOrigin(origin: string): boolean {
   return origin === window.location.origin;
@@ -25,9 +26,11 @@ export async function fetchMcpStatus(
     },
     body: JSON.stringify({ connectors }),
   });
-  const data = (await res.json()) as McpStatusResponse & { error?: string };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.error || 'Could not load connector runtime status.');
+  const data = await parseJsonSafe<
+    McpStatusResponse & { error?: string; code?: string; details?: unknown }
+  >(res);
+  if (!res.ok || !data?.ok) {
+    throw buildApiClientError(res.status, data, 'Could not load connector runtime status.');
   }
   return data;
 }
@@ -52,15 +55,17 @@ export async function saveMcpConnectorCredentials(
     },
     body: JSON.stringify(payload),
   });
-  const data = (await res.json()) as {
-    ok: boolean;
-    status: McpConnectorRuntimeStatus;
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    status?: McpConnectorRuntimeStatus;
     error?: string;
-  };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.error || 'Could not save connector credentials.');
+    code?: string;
+    details?: unknown;
+  }>(res);
+  if (!res.ok || !data?.ok || !data.status) {
+    throw buildApiClientError(res.status, data, 'Could not save connector credentials.');
   }
-  return data;
+  return { ok: true, status: data.status };
 }
 
 export async function startMcpOAuth(
@@ -89,16 +94,18 @@ export async function startMcpOAuth(
     },
     body: JSON.stringify(payload),
   });
-  const data = (await res.json()) as {
+  const data = await parseJsonSafe<{
     ok?: boolean;
     authorizeUrl?: string;
     clientId?: string;
     registrationMode?: McpOAuthRegistrationMode;
     scope?: string;
     error?: string;
-  };
-  if (!res.ok || !data.ok || !data.authorizeUrl) {
-    throw new Error(data.error || 'Could not initiate OAuth 2.1 authorization.');
+    code?: string;
+    details?: unknown;
+  }>(res);
+  if (!res.ok || !data?.ok || !data.authorizeUrl) {
+    throw buildApiClientError(res.status, data, 'Could not initiate OAuth 2.1 authorization.');
   }
   return {
     authorizeUrl: data.authorizeUrl,
@@ -119,8 +126,8 @@ export async function disconnectMcpOAuth(idToken: string, connectorId: string): 
     body: JSON.stringify({ connectorId }),
   });
   if (!res.ok) {
-    const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error || 'Could not disconnect OAuth credentials.');
+    const data = await parseJsonSafe<{ error?: string; code?: string; details?: unknown }>(res);
+    throw buildApiClientError(res.status, data, 'Could not disconnect OAuth credentials.');
   }
 }
 
@@ -137,21 +144,29 @@ export async function discoverMcpConnectorTools(
     },
     body: JSON.stringify({ connector }),
   });
-  const data = (await res.json()) as McpDiscoverResponse & {
-    error?: string;
-    needsAuth?: boolean;
-    stepUpRequired?: boolean;
-    requiredScope?: string;
-  };
-  if (!res.ok || !data.ok) {
-    const err = new Error(data.error || 'Failed to discover MCP tools.') as Error & {
+  const data = await parseJsonSafe<
+    McpDiscoverResponse & {
+      error?: string;
+      code?: string;
+      details?: unknown;
+      needsAuth?: boolean;
+      stepUpRequired?: boolean;
+      requiredScope?: string;
+    }
+  >(res);
+  if (!res.ok || !data?.ok) {
+    const err = buildApiClientError(
+      res.status,
+      data,
+      'Failed to discover MCP tools.',
+    ) as ApiClientError & {
       needsAuth?: boolean;
       stepUpRequired?: boolean;
       requiredScope?: string;
     };
-    err.needsAuth = data.needsAuth;
-    err.stepUpRequired = data.stepUpRequired;
-    err.requiredScope = data.requiredScope;
+    err.needsAuth = data?.needsAuth;
+    err.stepUpRequired = data?.stepUpRequired;
+    err.requiredScope = data?.requiredScope;
     throw err;
   }
   return data;
@@ -175,8 +190,8 @@ export async function resolveMcpApproval(
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error || 'Could not submit approval decision.');
+    const data = await parseJsonSafe<{ error?: string; code?: string; details?: unknown }>(res);
+    throw buildApiClientError(res.status, data, 'Could not submit approval decision.');
   }
 }
 
@@ -239,7 +254,6 @@ export function openMcpOAuthPopup(opts: {
     pollTimer = window.setInterval(async () => {
       if (!popup.closed) return;
       cleanup();
-      // Re-check vault status in case a COOP provider severed window.opener
       try {
         const connected = await opts.checkConnectedAfterClose();
         if (connected) {

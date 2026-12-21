@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo } from 'react';
+import { lazy, Suspense, useMemo, type RefObject } from 'react';
 import { LogOut, MessageSquare, PanelRightOpen, Plus, Settings } from 'lucide-react';
 import { ActorStage } from './components/ActorStage';
 import { ChiefDock } from './components/ChiefDock';
@@ -7,13 +7,19 @@ import { KanbanBoard } from './components/KanbanBoard';
 import { LandingPage } from './components/LandingPage';
 import { TaskListView } from './components/TaskListView';
 import { WorkspaceToolbar } from './components/WorkspaceToolbar';
-import { ExecutionProvider, useExecution } from './contexts/ExecutionContext';
+import {
+  ExecutionProvider,
+  useChiefStream,
+  useExecutionActions,
+  useWorkerStream,
+} from './contexts/ExecutionContext';
 import { McpGovernanceProvider, useMcpGovernance } from './contexts/McpGovernanceContext';
 import { ToastProvider, useToast } from './contexts/ToastContext';
 import { WorkspaceDataProvider, useWorkspaceData } from './contexts/WorkspaceDataContext';
 import { useWorkspaceUi } from './hooks/useWorkspaceUi';
+import type { StoredTask } from './lib/store';
 import { getEffectiveActorRole } from './shared/format';
-import { MODEL_CATALOG, type ModelId } from './shared/types';
+import { MODEL_CATALOG, type ActorId, type ModelId } from './shared/types';
 
 const AdminSettingsModal = lazy(() =>
   import('./components/AdminSettingsModal').then((m) => ({ default: m.AdminSettingsModal })),
@@ -25,11 +31,221 @@ const TaskInspectorDrawer = lazy(() =>
   import('./components/TaskModals').then((m) => ({ default: m.TaskInspectorDrawer })),
 );
 
+/** Leaf wrapper subscribing to WorkerStreamContext so WorkspaceShell never re-renders on worker tokens. */
+function ConnectedActorStage({
+  filterActor,
+  onFilterActor,
+  onFocusChief,
+}: {
+  filterActor: ActorId | 'all';
+  onFilterActor: (actor: ActorId | 'all') => void;
+  onFocusChief: () => void;
+}) {
+  const data = useWorkspaceData();
+  const exec = useExecutionActions();
+  const { liveCaptions } = useWorkerStream();
+
+  return (
+    <ActorStage
+      tasks={data.tasks}
+      activeWorkerTaskIds={exec.activeWorkerTaskIds}
+      liveCaptions={liveCaptions}
+      chiefStreaming={exec.chiefBusy}
+      filterActor={filterActor}
+      agentOverrides={data.agentOverrides}
+      disabledActors={data.workspaceSettings.disabledActors}
+      onFilterActor={onFilterActor}
+      onFocusChief={onFocusChief}
+    />
+  );
+}
+
+/** Leaf wrapper subscribing to WorkerStreamContext for Board / List views. */
+function ConnectedBoardSurface({
+  viewMode,
+  filteredTasks,
+  hasActiveFilters,
+  onSelectTask,
+  onOpenNewTask,
+  onClearFilters,
+  onAskChiefToSteer,
+}: {
+  viewMode: 'board' | 'list';
+  filteredTasks: StoredTask[];
+  hasActiveFilters: boolean;
+  onSelectTask: (task: StoredTask) => void;
+  onOpenNewTask: () => void;
+  onClearFilters: () => void;
+  onAskChiefToSteer: (task: StoredTask) => void;
+}) {
+  const data = useWorkspaceData();
+  const governance = useMcpGovernance();
+  const exec = useExecutionActions();
+  const { liveCaptions } = useWorkerStream();
+
+  if (viewMode === 'board') {
+    return (
+      <KanbanBoard
+        tasks={filteredTasks}
+        totalTaskCount={data.tasks.length}
+        activeWorkerTaskIds={exec.activeWorkerTaskIds}
+        pendingApprovalTaskIds={governance.pendingApprovalTaskIds}
+        liveStreams={liveCaptions}
+        hasActiveFilters={hasActiveFilters}
+        loading={data.loadingBoard}
+        hasSeeded={Boolean(data.profile?.seeded)}
+        seeding={data.seeding}
+        onSelectTask={onSelectTask}
+        onMoveTask={(taskId, col) => void data.moveTask(taskId, col)}
+        onOpenNewTask={onOpenNewTask}
+        onLoadSampleBoard={() => void data.loadSampleBoard()}
+        onClearFilters={onClearFilters}
+        onAskChiefToTriage={() => void exec.sendToChief('Triage the backlog and assign the team.')}
+        onAskChiefToSteer={onAskChiefToSteer}
+        onStopWorker={exec.stopWorker}
+        onResumeWorker={exec.resumeWorker}
+      />
+    );
+  }
+
+  return (
+    <TaskListView
+      tasks={filteredTasks}
+      activeWorkerTaskIds={exec.activeWorkerTaskIds}
+      liveCaptions={liveCaptions}
+      hasActiveFilters={hasActiveFilters}
+      onSelectTask={onSelectTask}
+      onOpenNewTask={onOpenNewTask}
+      onClearFilters={onClearFilters}
+    />
+  );
+}
+
+/** Leaf wrapper subscribing to ChiefStreamContext so Elena's token stream stays isolated to the dock. */
+function ConnectedChiefDock({
+  chiefModelLabel,
+  chiefRoleLabel,
+  onResetThread,
+  onOpenTaskByRef,
+  onCollapseDesktop,
+  onCloseMobile,
+  inputRef,
+}: {
+  chiefModelLabel: string;
+  chiefRoleLabel: string;
+  onResetThread: () => void;
+  onOpenTaskByRef: (ref: string) => void;
+  onCollapseDesktop?: () => void;
+  onCloseMobile?: () => void;
+  inputRef: RefObject<HTMLTextAreaElement | null>;
+}) {
+  const data = useWorkspaceData();
+  const governance = useMcpGovernance();
+  const exec = useExecutionActions();
+  const chief = useChiefStream();
+  const activeWorkerCount = Object.keys(exec.activeWorkerTaskIds).length;
+
+  return (
+    <ChiefDock
+      messages={data.messages}
+      tasks={data.tasks}
+      activeWorkerCount={activeWorkerCount}
+      streamingText={chief.chiefStreamText}
+      activeTools={chief.chiefActiveTools}
+      busy={chief.chiefBusy}
+      errorText={chief.chiefError}
+      draftPrompt={chief.chiefDraft}
+      chiefModelLabel={chiefModelLabel}
+      chiefRoleLabel={chiefRoleLabel}
+      pendingApprovals={governance.chiefPendingApprovals}
+      pendingStepUps={governance.chiefPendingStepUps}
+      onRespondMcpApproval={governance.respondApproval}
+      onAuthorizeMcpStepUp={governance.authorizeStepUp}
+      onDismissMcpStepUp={governance.dismissStepUp}
+      onDraftChange={exec.setChiefDraft}
+      onSend={exec.sendToChief}
+      onRetryLast={
+        chief.lastFailedChiefText
+          ? () => void exec.sendToChief(chief.lastFailedChiefText!)
+          : undefined
+      }
+      onStopStreaming={exec.stopChiefStreaming}
+      onResetThread={onResetThread}
+      onOpenTaskByRef={onOpenTaskByRef}
+      onCollapseDesktop={onCollapseDesktop}
+      onCloseMobile={onCloseMobile}
+      inputRef={inputRef}
+    />
+  );
+}
+
+/** Leaf wrapper subscribing to WorkerStreamContext for the active task inspector drawer. */
+function ConnectedTaskInspector({
+  task,
+  hasPrev,
+  hasNext,
+  onSelectPrev,
+  onSelectNext,
+  onClose,
+  onAskElena,
+}: {
+  task: StoredTask;
+  hasPrev: boolean;
+  hasNext: boolean;
+  onSelectPrev: () => void;
+  onSelectNext: () => void;
+  onClose: () => void;
+  onAskElena: (prompt: string) => void;
+}) {
+  const data = useWorkspaceData();
+  const governance = useMcpGovernance();
+  const exec = useExecutionActions();
+  const { liveTranscripts } = useWorkerStream();
+
+  const selectedTaskPendingApprovals = useMemo(
+    () => governance.pendingMcpApprovals.filter((a) => a.taskId === task.id),
+    [governance.pendingMcpApprovals, task.id],
+  );
+  const selectedTaskPendingStepUps = useMemo(
+    () => governance.pendingMcpStepUps.filter((s) => s.taskId === task.id),
+    [governance.pendingMcpStepUps, task.id],
+  );
+
+  if (!data.user) return null;
+
+  return (
+    <TaskInspectorDrawer
+      task={task}
+      userId={data.user.uid}
+      getIdToken={data.getIdToken}
+      isRunning={Boolean(exec.activeWorkerTaskIds[task.id])}
+      liveStreamText={liveTranscripts[task.id] ?? ''}
+      activeWorkerId={exec.activeWorkerTaskIds[task.id]}
+      logRefreshKey={data.taskLogRefreshMap[task.id] ?? 0}
+      hasPrev={hasPrev}
+      hasNext={hasNext}
+      onSelectPrev={onSelectPrev}
+      onSelectNext={onSelectNext}
+      onClose={onClose}
+      onAskElena={onAskElena}
+      onMoveTask={data.moveTask}
+      onUpdateDetails={data.updateTask}
+      onStopWorker={exec.stopWorker}
+      onResumeWorker={exec.resumeWorker}
+      pendingApprovals={selectedTaskPendingApprovals}
+      pendingStepUps={selectedTaskPendingStepUps}
+      onRespondMcpApproval={governance.respondApproval}
+      onAuthorizeMcpStepUp={governance.authorizeStepUp}
+      onDismissMcpStepUp={governance.dismissStepUp}
+      onDelete={data.deleteTask}
+    />
+  );
+}
+
 function WorkspaceShell() {
   const { pushToast } = useToast();
   const data = useWorkspaceData();
-  const governance = useMcpGovernance();
-  const exec = useExecution();
+  const exec = useExecutionActions();
 
   const ui = useWorkspaceUi({
     isAuthenticated: Boolean(data.user),
@@ -37,22 +253,6 @@ function WorkspaceShell() {
     tasksRef: data.tasksRef,
     onSetChiefDraft: exec.setChiefDraft,
   });
-
-  const selectedTaskPendingApprovals = useMemo(
-    () =>
-      ui.selectedTask
-        ? governance.pendingMcpApprovals.filter((a) => a.taskId === ui.selectedTask!.id)
-        : [],
-    [governance.pendingMcpApprovals, ui.selectedTask],
-  );
-
-  const selectedTaskPendingStepUps = useMemo(
-    () =>
-      ui.selectedTask
-        ? governance.pendingMcpStepUps.filter((s) => s.taskId === ui.selectedTask!.id)
-        : [],
-    [governance.pendingMcpStepUps, ui.selectedTask],
-  );
 
   const effectiveChiefModelId: ModelId =
     data.agentOverrides.elena?.model && data.agentOverrides.elena.model !== 'default'
@@ -177,14 +377,8 @@ function WorkspaceShell() {
       {/* Main Split Workspace: Actor Stage + Toolbar + Board/List | Chief of Staff Command Dock */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
-          <ActorStage
-            tasks={data.tasks}
-            activeWorkerTaskIds={exec.activeWorkerTaskIds}
-            liveCaptions={exec.liveCaptions}
-            chiefStreaming={exec.chiefBusy}
+          <ConnectedActorStage
             filterActor={ui.filterActor}
-            agentOverrides={data.agentOverrides}
-            disabledActors={data.workspaceSettings.disabledActors}
             onFilterActor={ui.setFilterActor}
             onFocusChief={ui.focusChiefDock}
           />
@@ -204,42 +398,17 @@ function WorkspaceShell() {
           />
 
           <ErrorBoundary>
-            {ui.viewMode === 'board' ? (
-              <KanbanBoard
-                tasks={ui.filteredTasks}
-                totalTaskCount={data.tasks.length}
-                activeWorkerTaskIds={exec.activeWorkerTaskIds}
-                pendingApprovalTaskIds={governance.pendingApprovalTaskIds}
-                liveStreams={exec.liveCaptions}
-                hasActiveFilters={ui.hasActiveFilters}
-                loading={data.loadingBoard}
-                hasSeeded={Boolean(data.profile?.seeded)}
-                seeding={data.seeding}
-                onSelectTask={(task) => ui.setSelectedTaskId(task.id)}
-                onMoveTask={(taskId, col) => void data.moveTask(taskId, col)}
-                onOpenNewTask={() => ui.setNewTaskOpen(true)}
-                onLoadSampleBoard={() => void data.loadSampleBoard()}
-                onClearFilters={ui.clearFilters}
-                onAskChiefToTriage={() =>
-                  void exec.sendToChief('Triage the backlog and assign the team.')
-                }
-                onAskChiefToSteer={(task) =>
-                  ui.askElenaAboutTask(`Please steer ${task.code} (${task.title}): `)
-                }
-                onStopWorker={exec.stopWorker}
-                onResumeWorker={exec.resumeWorker}
-              />
-            ) : (
-              <TaskListView
-                tasks={ui.filteredTasks}
-                activeWorkerTaskIds={exec.activeWorkerTaskIds}
-                liveCaptions={exec.liveCaptions}
-                hasActiveFilters={ui.hasActiveFilters}
-                onSelectTask={(task) => ui.setSelectedTaskId(task.id)}
-                onOpenNewTask={() => ui.setNewTaskOpen(true)}
-                onClearFilters={ui.clearFilters}
-              />
-            )}
+            <ConnectedBoardSurface
+              viewMode={ui.viewMode}
+              filteredTasks={ui.filteredTasks}
+              hasActiveFilters={ui.hasActiveFilters}
+              onSelectTask={(task) => ui.setSelectedTaskId(task.id)}
+              onOpenNewTask={() => ui.setNewTaskOpen(true)}
+              onClearFilters={ui.clearFilters}
+              onAskChiefToSteer={(task) =>
+                ui.askElenaAboutTask(`Please steer ${task.code} (${task.title}): `)
+              }
+            />
           </ErrorBoundary>
         </main>
 
@@ -247,30 +416,9 @@ function WorkspaceShell() {
         {!ui.chiefDockCollapsed && (
           <div className="hidden lg:flex h-full shrink-0">
             <ErrorBoundary>
-              <ChiefDock
-                messages={data.messages}
-                tasks={data.tasks}
-                activeWorkerCount={activeWorkerCount}
-                streamingText={exec.chiefStreamText}
-                activeTools={exec.chiefActiveTools}
-                busy={exec.chiefBusy}
-                errorText={exec.chiefError}
-                draftPrompt={exec.chiefDraft}
+              <ConnectedChiefDock
                 chiefModelLabel={chiefModelLabel}
                 chiefRoleLabel={chiefRoleLabel}
-                pendingApprovals={governance.chiefPendingApprovals}
-                pendingStepUps={governance.chiefPendingStepUps}
-                onRespondMcpApproval={governance.respondApproval}
-                onAuthorizeMcpStepUp={governance.authorizeStepUp}
-                onDismissMcpStepUp={governance.dismissStepUp}
-                onDraftChange={exec.setChiefDraft}
-                onSend={exec.sendToChief}
-                onRetryLast={
-                  exec.lastFailedChiefText
-                    ? () => void exec.sendToChief(exec.lastFailedChiefText!)
-                    : undefined
-                }
-                onStopStreaming={exec.stopChiefStreaming}
                 onResetThread={handleResetThread}
                 onOpenTaskByRef={ui.openTaskByRef}
                 onCollapseDesktop={() => ui.setChiefDockCollapsed(true)}
@@ -294,30 +442,9 @@ function WorkspaceShell() {
               </div>
               <div className="flex-1 min-h-0">
                 <ErrorBoundary>
-                  <ChiefDock
-                    messages={data.messages}
-                    tasks={data.tasks}
-                    activeWorkerCount={activeWorkerCount}
-                    streamingText={exec.chiefStreamText}
-                    activeTools={exec.chiefActiveTools}
-                    busy={exec.chiefBusy}
-                    errorText={exec.chiefError}
-                    draftPrompt={exec.chiefDraft}
+                  <ConnectedChiefDock
                     chiefModelLabel={chiefModelLabel}
                     chiefRoleLabel={chiefRoleLabel}
-                    pendingApprovals={governance.chiefPendingApprovals}
-                    pendingStepUps={governance.chiefPendingStepUps}
-                    onRespondMcpApproval={governance.respondApproval}
-                    onAuthorizeMcpStepUp={governance.authorizeStepUp}
-                    onDismissMcpStepUp={governance.dismissStepUp}
-                    onDraftChange={exec.setChiefDraft}
-                    onSend={exec.sendToChief}
-                    onRetryLast={
-                      exec.lastFailedChiefText
-                        ? () => void exec.sendToChief(exec.lastFailedChiefText!)
-                        : undefined
-                    }
-                    onStopStreaming={exec.stopChiefStreaming}
                     onResetThread={handleResetThread}
                     onOpenTaskByRef={ui.openTaskByRef}
                     onCloseMobile={() => ui.setMobileDockOpen(false)}
@@ -377,14 +504,8 @@ function WorkspaceShell() {
       {/* Task & Actor Deliverable Inspector */}
       {ui.selectedTask && (
         <Suspense fallback={null}>
-          <TaskInspectorDrawer
+          <ConnectedTaskInspector
             task={ui.selectedTask}
-            userId={data.user.uid}
-            getIdToken={data.getIdToken}
-            isRunning={Boolean(exec.activeWorkerTaskIds[ui.selectedTask.id])}
-            liveStreamText={exec.liveTranscripts[ui.selectedTask.id] ?? ''}
-            activeWorkerId={exec.activeWorkerTaskIds[ui.selectedTask.id]}
-            logRefreshKey={data.taskLogRefreshMap[ui.selectedTask.id] ?? 0}
             hasPrev={ui.selectedIndex > 0}
             hasNext={ui.selectedIndex >= 0 && ui.selectedIndex < ui.orderedNavTasks.length - 1}
             onSelectPrev={() => {
@@ -399,16 +520,6 @@ function WorkspaceShell() {
             }}
             onClose={() => ui.setSelectedTaskId(null)}
             onAskElena={ui.askElenaAboutTask}
-            onMoveTask={data.moveTask}
-            onUpdateDetails={data.updateTask}
-            onStopWorker={exec.stopWorker}
-            onResumeWorker={exec.resumeWorker}
-            pendingApprovals={selectedTaskPendingApprovals}
-            pendingStepUps={selectedTaskPendingStepUps}
-            onRespondMcpApproval={governance.respondApproval}
-            onAuthorizeMcpStepUp={governance.authorizeStepUp}
-            onDismissMcpStepUp={governance.dismissStepUp}
-            onDelete={data.deleteTask}
           />
         </Suspense>
       )}
