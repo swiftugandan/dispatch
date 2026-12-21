@@ -13,6 +13,7 @@ import { ActorAvatar } from './components/ActorAvatar';
 import { ActorStage } from './components/ActorStage';
 import { ChiefDock } from './components/ChiefDock';
 import { KanbanBoard } from './components/KanbanBoard';
+import { LandingPage } from './components/LandingPage';
 import { TaskListView } from './components/TaskListView';
 import { NewTaskModal, TaskInspectorDrawer } from './components/TaskModals';
 import { WorkspaceToolbar, type WorkspaceViewMode } from './components/WorkspaceToolbar';
@@ -1081,66 +1082,11 @@ export default function App() {
   // Unauthenticated Landing Gate
   if (!user) {
     return (
-      <div className="min-h-screen bg-[#F6F7F8] flex flex-col">
-        <header className="px-6 py-4 flex items-center justify-between gap-8 border-b border-[#E2E5E9] bg-white">
-          <span className="font-display text-[17px] font-bold tracking-tight text-[#111318] whitespace-nowrap shrink-0">
-            Dispatch
-          </span>
-          <button
-            type="button"
-            disabled={signingIn}
-            onClick={handleSignIn}
-            className="px-4 py-2 text-[13px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
-          >
-            {signingIn ? 'Signing in…' : 'Sign in with Google'}
-          </button>
-        </header>
-
-        <main className="flex-1 flex items-center justify-center px-6 py-16">
-          <div className="max-w-3xl w-full text-center">
-            <div className="flex items-center justify-center gap-3 sm:gap-5 mb-9 flex-wrap">
-              {(['sora', 'marcus', 'elena', 'devon', 'nadia'] as ActorId[]).map((actorId) => {
-                const meta = ACTOR_ROSTER[actorId];
-                const isChief = actorId === 'elena';
-                return (
-                  <div key={actorId} className="flex flex-col items-center gap-2">
-                    <ActorAvatar actorId={actorId} size={isChief ? 'lg' : 'md'} />
-                    <div className="text-center leading-tight">
-                      <div className="text-[12.5px] font-semibold text-[#111318]">{meta.name}</div>
-                      <div className="text-[11px] text-[#6B7280]">{meta.role}</div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            <h1
-              className="font-display font-bold tracking-tight text-[#111318] mx-auto max-w-2xl"
-              style={{ fontSize: 'clamp(2rem, 4vw, 3rem)', textWrap: 'balance', lineHeight: 1.12 }}
-            >
-              One Chief of Staff. A full board of working agents.
-            </h1>
-
-            <p className="mt-4 text-[15.5px] text-[#4B5563] max-w-xl mx-auto leading-relaxed">
-              Drop work into Backlog and talk solely with Elena. She delegates cards to Sora,
-              Marcus, Devon, and Nadia, streams their tool loops live across the Kanban board, and
-              persists every session checkpoint to Firestore.
-            </p>
-
-            <div className="mt-8 flex flex-col items-center gap-3">
-              <button
-                type="button"
-                disabled={signingIn}
-                onClick={handleSignIn}
-                className="px-6 py-3 text-[14px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
-              >
-                {signingIn ? 'Opening Google Sign-In…' : 'Open your workspace'}
-              </button>
-              {authError && <p className="text-[12.5px] text-[#B91C1C] max-w-sm">{authError}</p>}
-            </div>
-          </div>
-        </main>
-      </div>
+      <LandingPage
+        signingIn={signingIn}
+        authError={authError}
+        onSignIn={handleSignIn}
+      />
     );
   }
 
