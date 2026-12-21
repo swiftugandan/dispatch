@@ -1,6 +1,14 @@
 import http from 'http';
 import crypto from 'crypto';
-import { context, trace, SpanStatusCode, type Span, type Tracer } from '@opentelemetry/api';
+import {
+  context,
+  propagation,
+  trace,
+  SpanStatusCode,
+  type Context,
+  type Span,
+  type Tracer,
+} from '@opentelemetry/api';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
 import { resourceFromAttributes } from '@opentelemetry/resources';
 import { NodeSDK } from '@opentelemetry/sdk-node';
@@ -128,6 +136,14 @@ export const llmTokensTotal = new Counter({
   registers: [metricsRegistry],
 });
 
+export const llmLatencySeconds = new Histogram({
+  name: 'dispatch_llm_latency_seconds',
+  help: 'LLM HTTP request latency in seconds',
+  labelNames: ['provider', 'model', 'role', 'outcome'] as const,
+  buckets: [0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 45, 90],
+  registers: [metricsRegistry],
+});
+
 export const mcpToolCallsTotal = new Counter({
   name: 'dispatch_mcp_tool_calls_total',
   help: 'Total guarded MCP tool invocations by risk class and outcome',
@@ -194,14 +210,37 @@ export function getTracer(scope = 'dispatch'): Tracer {
   return trace.getTracer(scope, '0.1.0');
 }
 
+export function extractTraceContext(
+  carrier?: Record<string, string | string[] | undefined> | null,
+): Context {
+  if (!carrier) return context.active();
+  const normalized: Record<string, string> = {};
+  for (const [k, v] of Object.entries(carrier)) {
+    if (typeof v === 'string' && v.length > 0) {
+      normalized[k.toLowerCase()] = v;
+    } else if (Array.isArray(v) && typeof v[0] === 'string' && v[0].length > 0) {
+      normalized[k.toLowerCase()] = v[0];
+    }
+  }
+  return propagation.extract(context.active(), normalized);
+}
+
+export function injectTraceContext(): Record<string, string> {
+  const carrier: Record<string, string> = {};
+  propagation.inject(context.active(), carrier);
+  return carrier;
+}
+
 export async function withSpan<T>(
   name: string,
   attributes: Record<string, string | number | boolean>,
   fn: (span: Span) => Promise<T>,
   scope = 'dispatch',
+  parentContext?: Context,
 ): Promise<T> {
   const tracer = getTracer(scope);
-  return tracer.startActiveSpan(name, { attributes }, async (span) => {
+  const ctx = parentContext ?? context.active();
+  return tracer.startActiveSpan(name, { attributes }, ctx, async (span) => {
     try {
       const result = await fn(span);
       span.setStatus({ code: SpanStatusCode.OK });
@@ -217,6 +256,39 @@ export async function withSpan<T>(
       span.end();
     }
   });
+}
+
+export async function withExtractedSpan<T>(
+  name: string,
+  carrier: Record<string, string | string[] | undefined> | undefined | null,
+  attributes: Record<string, string | number | boolean>,
+  fn: (span: Span) => Promise<T>,
+  scope = 'dispatch',
+): Promise<T> {
+  return withSpan(name, attributes, fn, scope, extractTraceContext(carrier));
+}
+
+export function startHttpRequestSpan(
+  name: string,
+  headers: Record<string, string | string[] | undefined>,
+  attributes: Record<string, string | number | boolean>,
+  runNext: (finishSpan: (statusCode: number) => void) => void,
+): void {
+  const parentCtx = extractTraceContext(headers);
+  const tracer = getTracer('dispatch.http');
+  const span = tracer.startSpan(name, { attributes }, parentCtx);
+  const activeCtx = trace.setSpan(parentCtx, span);
+  let ended = false;
+  const finishSpan = (statusCode: number) => {
+    if (ended) return;
+    ended = true;
+    span.setAttribute('http.status_code', statusCode);
+    span.setStatus({
+      code: statusCode >= 500 ? SpanStatusCode.ERROR : SpanStatusCode.OK,
+    });
+    span.end();
+  };
+  context.with(activeCtx, () => runNext(finishSpan));
 }
 
 // --- Isolated Internal Prometheus /metrics Server ---

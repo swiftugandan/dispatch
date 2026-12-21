@@ -12,9 +12,6 @@ import {
   normalizeAgentOverrides,
   normalizeBoardTasks,
   normalizeMcpConnectors,
-  runChiefSseTurn,
-  type McpVaultStore,
-  type SseResponseLike,
   type TemporalOrchestrator,
 } from '@dispatch/runtime';
 
@@ -22,7 +19,6 @@ export interface AgentRunServiceDeps {
   config: ServerConfig;
   db: DatabaseStore | null;
   coord: CoordinationStore | null;
-  vault: McpVaultStore | null;
   temporal: TemporalOrchestrator | null;
 }
 
@@ -35,19 +31,6 @@ export class AgentRunService {
 
   getCoordinationStore(): CoordinationStore | null {
     return this.deps.coord;
-  }
-
-  async runChiefChat(ownerId: string, body: Record<string, unknown>, res: SseResponseLike): Promise<void> {
-    await runChiefSseTurn({
-      ownerId,
-      body,
-      config: this.deps.config,
-      db: this.deps.db,
-      coord: this.deps.coord,
-      vault: this.deps.vault,
-      temporal: this.deps.temporal,
-      res,
-    });
   }
 
   async startSpecialistRun(

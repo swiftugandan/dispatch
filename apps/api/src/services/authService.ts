@@ -84,20 +84,20 @@ export class AuthService {
 
     const existingCount = await this.db.countUsers();
     const userId = `usr_${crypto.randomBytes(10).toString('hex')}`;
-    const created = await this.db.createUser({
-      id: userId,
-      email: normalizedEmail,
-      displayName: input.displayName.trim(),
-      passwordHash: hashPassword(input.password),
-      role: existingCount === 0 ? 'owner' : 'member',
-    });
-
     const sessionId = crypto.randomBytes(24).toString('hex');
-    await this.db.createSession({
-      id: sessionId,
-      userId: created.id,
-      expiresAt: new Date(Date.now() + SESSION_TTL_MS),
-    });
+    const { user: created } = await this.db.createUserWithSession(
+      {
+        id: userId,
+        email: normalizedEmail,
+        displayName: input.displayName.trim(),
+        passwordHash: hashPassword(input.password),
+        role: existingCount === 0 ? 'owner' : 'member',
+      },
+      {
+        id: sessionId,
+        expiresAt: new Date(Date.now() + SESSION_TTL_MS),
+      },
+    );
 
     return {
       user: {

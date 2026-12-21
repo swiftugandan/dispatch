@@ -4,7 +4,7 @@ import type {
   AgentTaskWorkflowState,
   ApprovalSignalPayload,
 } from '@dispatch/contracts';
-import type { ServerConfig } from '@dispatch/platform';
+import { injectTraceContext, type ServerConfig } from '@dispatch/platform';
 
 export class WorkflowAlreadyRunningError extends Error {
   constructor(message = 'This task is already running live.') {
@@ -80,11 +80,16 @@ export class TemporalClientOrchestrator implements TemporalOrchestrator {
   ): Promise<{ workflowId: string; runId: string }> {
     const client = await this.getClient();
     const workflowId = buildTaskWorkflowId(input.ownerId, input.taskId);
+    const propagatedTrace = input.traceContext ?? injectTraceContext();
+    const payload: AgentTaskWorkflowInput =
+      Object.keys(propagatedTrace).length > 0
+        ? { ...input, traceContext: propagatedTrace }
+        : input;
     try {
       await client.workflow.start('AgentTaskWorkflow', {
         taskQueue: this.config.temporalTaskQueue,
         workflowId,
-        args: [input],
+        args: [payload],
         workflowIdReusePolicy: 'ALLOW_DUPLICATE',
         workflowIdConflictPolicy: 'FAIL',
       });

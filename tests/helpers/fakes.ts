@@ -110,6 +110,19 @@ export class FakeDatabaseStore implements DatabaseStore {
     return full;
   }
 
+  async createUserWithSession(
+    user: Omit<LocalUserRecord, 'createdAt'>,
+    session: { id: string; expiresAt: Date },
+  ): Promise<{ user: LocalUserRecord; session: SessionRecord }> {
+    const createdUser = await this.createUser(user);
+    const createdSession = await this.createSession({
+      id: session.id,
+      userId: createdUser.id,
+      expiresAt: session.expiresAt,
+    });
+    return { user: createdUser, session: createdSession };
+  }
+
   async ensureLocalOwner(opts: {
     id: string;
     email: string;

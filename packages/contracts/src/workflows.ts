@@ -28,6 +28,7 @@ export interface AgentTaskWorkflowInput {
   model?: string;
   agentOverrides?: Partial<Record<ActorId, AgentOverrideDTO>>;
   mcpConnectors?: McpConnectorDTO[];
+  traceContext?: Record<string, string>;
 }
 
 export interface AgentTaskWorkflowState {

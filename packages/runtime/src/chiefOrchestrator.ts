@@ -351,7 +351,12 @@ export async function runChiefSseTurn(opts: {
         }
 
         const result = await turn.result;
-        logUsageMetrics(isWorkerReport ? 'chief:report' : 'chief:human', result.usage, llm.model);
+        logUsageMetrics(
+          isWorkerReport ? 'chief:report' : 'chief:human',
+          result.usage,
+          llm.model,
+          llm.providerLabel,
+        );
 
         if (result.stopReason === 'refused') {
           sendSse(res, {

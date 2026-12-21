@@ -319,6 +319,7 @@ export function logUsageMetrics(
       }
     | undefined,
   model = 'default',
+  provider = 'local_openai',
 ): void {
   if (!usage) return;
   const input = Number(usage.inputTokens ?? 0);
@@ -328,12 +329,13 @@ export function logUsageMetrics(
   const totalPrompt = input + cacheRead;
   const hitPct = totalPrompt > 0 ? Math.round((cacheRead / totalPrompt) * 100) : 0;
 
-  if (input > 0) llmTokensTotal.inc({ model, direction: 'input' }, input);
-  if (output > 0) llmTokensTotal.inc({ model, direction: 'output' }, output);
-  if (cacheRead > 0) llmTokensTotal.inc({ model, direction: 'cache_read' }, cacheRead);
+  if (input > 0) llmTokensTotal.inc({ provider, model, direction: 'input' }, input);
+  if (output > 0) llmTokensTotal.inc({ provider, model, direction: 'output' }, output);
+  if (cacheRead > 0) llmTokensTotal.inc({ provider, model, direction: 'cache_read' }, cacheRead);
 
   logger.info('llm_usage', {
     label,
+    provider,
     model,
     inputTokens: input,
     outputTokens: output,

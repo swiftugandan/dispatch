@@ -231,9 +231,37 @@ export default [
                 'pino',
                 'prom-client',
                 '@opentelemetry/*',
+                ...NODE_IO_PATTERNS,
               ],
               message:
-                'Frontend apps/web may only import @dispatch/contracts from workspace packages.',
+                'Frontend apps/web may only import @dispatch/contracts from workspace packages and must never import Node built-ins or backend drivers.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+
+  // 5b. @dispatch/runtime MUST NOT import apps/*, express, or direct drizzle-orm queries
+  {
+    files: ['packages/runtime/src/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                '@dispatch/api',
+                '@dispatch/worker',
+                '@dispatch/web',
+                'express',
+                'drizzle-orm',
+                'drizzle-orm/*',
+                'pg',
+              ],
+              message:
+                'packages/runtime must remain framework-agnostic and delegate persistence to @dispatch/db repositories.',
             },
           ],
         },
@@ -272,6 +300,25 @@ export default [
               group: ['@dispatch/worker', '@dispatch/workflows'],
               message:
                 'apps/api communicates with workers through TemporalOrchestrator in @dispatch/runtime.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+
+  // 8. @dispatch/worker MUST NOT import express, apps/api, or apps/web
+  {
+    files: ['apps/worker/src/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: ['@dispatch/api', '@dispatch/web', 'express'],
+              message:
+                'apps/worker is an isolated Temporal worker process and must not import Express routers or web frontend modules.',
             },
           ],
         },

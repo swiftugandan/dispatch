@@ -6,5 +6,6 @@ export * from './services/adminService.js';
 export * from './services/agentRunService.js';
 export * from './services/authService.js';
 export * from './services/boardService.js';
+export * from './services/chiefChatService.js';
 export * from './services/mcpService.js';
 export * from './services/workspaceService.js';

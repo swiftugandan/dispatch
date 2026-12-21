@@ -18,9 +18,11 @@ import {
   type RateLimitBackend,
 } from '../http/middleware.js';
 import type { AgentRunService } from '../services/agentRunService.js';
+import type { ChiefChatService } from '../services/chiefChatService.js';
 
 export interface AgentRouterDeps {
   agentRunService: AgentRunService;
+  chiefChatService: ChiefChatService;
   authMiddleware: RequestHandler;
   rateLimiter: RateLimitBackend;
 }
@@ -109,7 +111,7 @@ export function createAgentRouter(deps: AgentRouterDeps): Router {
     }),
     validateBody(chiefChatRequestSchema),
     asyncRoute(async (req, res) => {
-      await deps.agentRunService.runChiefChat(
+      await deps.chiefChatService.streamTurn(
         req.user!.uid,
         req.body as Record<string, unknown>,
         res,

@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  AuthService,
   BoardService,
+  ChiefChatService,
   hashPassword,
   signSessionId,
   verifyPassword,
@@ -21,11 +23,15 @@ import { bytea, schema } from '@dispatch/db';
 import {
   assertSafePublicUrlSync,
   buildPublicRuntimeConfig,
+  extractTraceContext,
   initTelemetry,
+  injectTraceContext,
   isBlockedIpAddress,
+  llmLatencySeconds,
   loadServerConfig,
   readResponseTextCapped,
   renderRuntimeConfigScript,
+  startHttpRequestSpan,
   startInternalMetricsServer,
   withSpan,
 } from '@dispatch/platform';
@@ -130,6 +136,34 @@ describe('@dispatch/api localAuth & layered BoardService', () => {
       (err: unknown) => err instanceof AppError && err.status === 404,
     );
   });
+
+  it('registers users atomically via AuthService.register and exports dedicated ChiefChatService', async () => {
+    const db = new FakeDatabaseStore();
+    const cfg = createTestConfig({ authMode: 'local_password' });
+    const authSvc = new AuthService({ config: cfg, db });
+
+    const reg = await authSvc.register({
+      email: 'operator@local.test',
+      password: 'strong-passphrase-123',
+      displayName: 'Operator',
+    });
+    assert.equal(reg.user.email, 'operator@local.test');
+    assert.ok(reg.signedCookie.includes('.'));
+
+    const sessionId = verifySignedSessionCookie(reg.signedCookie, cfg.sessionSecret);
+    assert.ok(sessionId);
+    const storedSession = await db.getSession(sessionId);
+    assert.equal(storedSession?.userId, reg.user.uid);
+
+    const chiefSvc = new ChiefChatService({
+      config: cfg,
+      db,
+      coord: null,
+      vault: null,
+      temporal: null,
+    });
+    assert.equal(typeof chiefSvc.streamTurn, 'function');
+  });
 });
 
 describe('@dispatch/platform config, telemetry & isolated Prometheus /metrics server', () => {
@@ -174,6 +208,28 @@ describe('@dispatch/platform config, telemetry & isolated Prometheus /metrics se
     const spanResult = await withSpan('test.span', { unit: true }, async () => 42);
     assert.equal(spanResult, 42);
 
+    const extracted = extractTraceContext({
+      traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01',
+    });
+    assert.ok(extracted);
+    let injectedCarrier: Record<string, string> | null = null;
+    startHttpRequestSpan(
+      'HTTP GET /api/board',
+      { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' },
+      { 'http.method': 'GET', 'http.target': '/api/board' },
+      (finishSpan) => {
+        injectedCarrier = injectTraceContext();
+        finishSpan(200);
+      },
+    );
+    assert.equal(typeof injectedCarrier, 'object');
+    assert.ok(injectedCarrier !== null);
+
+    llmLatencySeconds.observe(
+      { provider: 'local_openai', model: 'qwen2.5-coder:7b', role: 'specialist', outcome: 'ok' },
+      0.42,
+    );
+
     const disabledMetrics = await startInternalMetricsServer({
       metricsPort: 0,
       metricsHost: '127.0.0.1',
@@ -204,6 +260,7 @@ describe('@dispatch/platform config, telemetry & isolated Prometheus /metrics se
       assert.equal(ok.status, 200);
       const body = await ok.text();
       assert.ok(body.includes('dispatch_http_request_duration_seconds'));
+      assert.ok(body.includes('dispatch_llm_latency_seconds'));
     } finally {
       await metricsSrv.close();
     }

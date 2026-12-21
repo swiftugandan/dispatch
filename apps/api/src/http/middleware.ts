@@ -3,6 +3,7 @@ import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import type { ZodType } from 'zod';
 import {
   httpRequestDurationSeconds,
+  startHttpRequestSpan,
   type CoordinationStore,
 } from '@dispatch/platform';
 import { isAllowedRequestOrigin } from '@dispatch/runtime';
@@ -55,32 +56,50 @@ export class DistributedRateLimiter implements RateLimitBackend {
 }
 
 export function requestContextMiddleware(req: Request, res: Response, next: NextFunction): void {
-  const requestId = crypto.randomUUID().slice(0, 12);
+  const incomingReqId =
+    typeof req.headers['x-request-id'] === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(req.headers['x-request-id'])
+      ? req.headers['x-request-id']
+      : null;
+  const requestId = incomingReqId ?? crypto.randomUUID().slice(0, 12);
   const startedNs = process.hrtime.bigint();
   res.setHeader('X-Request-Id', requestId);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
 
-  res.on('finish', () => {
-    const elapsedSec = Number(process.hrtime.bigint() - startedNs) / 1e9;
-    const routePattern =
-      typeof req.route?.path === 'string'
-        ? `${req.baseUrl}${req.route.path}`
-        : req.path.startsWith('/api/')
-          ? req.path.replace(/\/[a-zA-Z0-9_-]{12,}/g, '/:id')
-          : 'static';
-    httpRequestDurationSeconds.observe(
-      {
-        method: req.method,
-        route: routePattern,
-        status: String(res.statusCode),
-      },
-      elapsedSec,
-    );
-  });
-
-  next();
+  startHttpRequestSpan(
+    `HTTP ${req.method}`,
+    req.headers as Record<string, string | string[] | undefined>,
+    {
+      'http.method': req.method,
+      'http.target': req.path,
+      'dispatch.request_id': requestId,
+    },
+    (finishSpan) => {
+      res.on('finish', () => {
+        const elapsedSec = Number(process.hrtime.bigint() - startedNs) / 1e9;
+        const routePattern =
+          typeof req.route?.path === 'string'
+            ? `${req.baseUrl}${req.route.path}`
+            : req.path.startsWith('/api/')
+              ? req.path.replace(/\/[a-zA-Z0-9_-]{12,}/g, '/:id')
+              : 'static';
+        httpRequestDurationSeconds.observe(
+          {
+            method: req.method,
+            route: routePattern,
+            status: String(res.statusCode),
+          },
+          elapsedSec,
+        );
+        finishSpan(res.statusCode);
+      });
+      res.on('close', () => {
+        if (!res.writableEnded) finishSpan(res.statusCode || 499);
+      });
+      next();
+    },
+  );
 }
 
 export function requireAllowedOrigin(req: Request, res: Response, next: NextFunction): void {

@@ -31,6 +31,7 @@ import { AdminService } from './services/adminService.js';
 import { AgentRunService } from './services/agentRunService.js';
 import { AuthService } from './services/authService.js';
 import { BoardService } from './services/boardService.js';
+import { ChiefChatService } from './services/chiefChatService.js';
 import { McpService } from './services/mcpService.js';
 import { WorkspaceService } from './services/workspaceService.js';
 
@@ -88,7 +89,8 @@ export function createApp(options: CreateAppOptions = {}): CreatedApp {
   const authService = new AuthService({ config, db });
   const boardService = new BoardService({ config, db, coord, objectStore });
   const mcpService = new McpService({ config, vault, coord, temporal });
-  const agentRunService = new AgentRunService({ config, db, coord, vault, temporal });
+  const agentRunService = new AgentRunService({ config, db, coord, temporal });
+  const chiefChatService = new ChiefChatService({ config, db, coord, vault, temporal });
   const workspaceService = new WorkspaceService(objectStore);
 
   app.set('trust proxy', config.trustProxy);
@@ -111,7 +113,7 @@ export function createApp(options: CreateAppOptions = {}): CreatedApp {
   app.use(createAuthRouter({ config, authService, rateLimiter }));
   app.use(createBoardRouter({ boardService, authMiddleware, rateLimiter }));
   app.use(createMcpRouter({ config, mcpService, authMiddleware, rateLimiter }));
-  app.use(createAgentRouter({ agentRunService, authMiddleware, rateLimiter }));
+  app.use(createAgentRouter({ agentRunService, chiefChatService, authMiddleware, rateLimiter }));
   app.use(createWorkspaceRouter({ workspaceService, authMiddleware, rateLimiter }));
 
   app.use(apiErrorHandler);

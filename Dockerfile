@@ -56,6 +56,15 @@ RUN if [ -f pnpm-lock.yaml ]; then \
       npm install --omit=dev --no-audit --no-fund && npm cache clean --force; \
     fi
 
+# Stage 2b: Slim API-only production dependencies (prunes worker-only unkernel Wasm & Temporal Rust Core binaries)
+FROM prod-deps AS prod-deps-api
+RUN rm -rf /app/node_modules/unkernel \
+    /app/node_modules/@temporalio/worker \
+    /app/node_modules/@temporalio/core-bridge* \
+    /app/node_modules/.pnpm/unkernel* \
+    /app/node_modules/.pnpm/@temporalio+worker* \
+    /app/node_modules/.pnpm/@temporalio+core-bridge*
+
 # Stage 3: Shared hardened non-root runtime base (compiled dist/ artifacts only, zero TypeScript sources)
 FROM node:22-bookworm-slim AS runtime-base
 
@@ -67,16 +76,14 @@ LABEL org.opencontainers.image.title="Dispatch" \
 ENV NODE_ENV=production \
     PORT=3000 \
     METRICS_PORT=9090 \
-    METRICS_HOST=127.0.0.1 \
-    NODE_OPTIONS="--experimental-wasm-jspi"
+    METRICS_HOST=127.0.0.1
 
 WORKDIR /app
 
 RUN groupadd --gid 10001 dispatch \
     && useradd --uid 10001 --gid 10001 --home-dir /tmp --shell /usr/sbin/nologin dispatch
 
-COPY --from=prod-deps --chown=10001:10001 /app/node_modules ./node_modules
-COPY --chown=10001:10001 package.json server.ts THIRD_PARTY_NOTICES.md ./
+COPY --chown=10001:10001 package.json THIRD_PARTY_NOTICES.md ./
 COPY --chown=10001:10001 packages/contracts/package.json ./packages/contracts/package.json
 COPY --chown=10001:10001 packages/platform/package.json ./packages/platform/package.json
 COPY --chown=10001:10001 packages/db/package.json ./packages/db/package.json
@@ -92,37 +99,49 @@ COPY --from=builder --chown=10001:10001 /app/packages/db/dist ./packages/db/dist
 COPY --from=builder --chown=10001:10001 /app/packages/db/migrations ./packages/db/migrations
 COPY --from=builder --chown=10001:10001 /app/packages/workflows/dist ./packages/workflows/dist
 COPY --from=builder --chown=10001:10001 /app/packages/runtime/dist ./packages/runtime/dist
-COPY --from=builder --chown=10001:10001 /app/apps/api/dist ./apps/api/dist
-COPY --from=builder --chown=10001:10001 /app/apps/worker/dist ./apps/worker/dist
-COPY --from=builder --chown=10001:10001 /app/apps/web/dist ./apps/web/dist
-
-USER 10001:10001
 
 # Target A: One-shot advisory-locked Drizzle migration runner (init container / K8s Job)
 FROM runtime-base AS migrate
 ENV DISPATCH_ROLE=migrate
+COPY --from=prod-deps-api --chown=10001:10001 /app/node_modules ./node_modules
+USER 10001:10001
 CMD ["node", "packages/db/dist/migrateCli.js"]
 
-# Target B: Dedicated API + SPA runtime
+# Target B: Slim dedicated API + SPA runtime (zero unkernel Wasm or Temporal worker binaries)
 FROM runtime-base AS runtime-api
 ENV DISPATCH_ROLE=api
+COPY --from=prod-deps-api --chown=10001:10001 /app/node_modules ./node_modules
+COPY --from=builder --chown=10001:10001 /app/apps/api/dist ./apps/api/dist
+COPY --from=builder --chown=10001:10001 /app/apps/web/dist ./apps/web/dist
+USER 10001:10001
 EXPOSE 3000 9090
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
   CMD node -e "const p=process.env.PORT||3000; fetch('http://127.0.0.1:'+p+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-CMD ["node", "server.ts"]
+CMD ["node", "apps/api/dist/server.js"]
 
-# Target C: Dedicated Temporal Worker runtime
+# Target C: Dedicated Temporal Worker runtime (with unkernel Wasm sandbox & Temporal Rust Core)
 FROM runtime-base AS runtime-worker
 ENV DISPATCH_ROLE=worker \
-    PORT=3001
+    PORT=3001 \
+    NODE_OPTIONS="--experimental-wasm-jspi"
+COPY --from=prod-deps --chown=10001:10001 /app/node_modules ./node_modules
+COPY --from=builder --chown=10001:10001 /app/apps/worker/dist ./apps/worker/dist
+USER 10001:10001
 EXPOSE 3001 9090
 HEALTHCHECK --interval=15s --timeout=5s --start-period=25s --retries=3 \
   CMD node -e "const p=process.env.PORT||3001; fetch('http://127.0.0.1:'+p+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-CMD ["node", "server.ts"]
+CMD ["node", "apps/worker/dist/server.js"]
 
 # Target D (Default): Unified all-in-one 12-factor runtime (override role via DISPATCH_ROLE)
 FROM runtime-base AS runtime-all
-ENV DISPATCH_ROLE=all
+ENV DISPATCH_ROLE=all \
+    NODE_OPTIONS="--experimental-wasm-jspi"
+COPY --from=prod-deps --chown=10001:10001 /app/node_modules ./node_modules
+COPY --chown=10001:10001 server.ts ./
+COPY --from=builder --chown=10001:10001 /app/apps/api/dist ./apps/api/dist
+COPY --from=builder --chown=10001:10001 /app/apps/worker/dist ./apps/worker/dist
+COPY --from=builder --chown=10001:10001 /app/apps/web/dist ./apps/web/dist
+USER 10001:10001
 EXPOSE 3000 9090
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
   CMD node -e "const p=process.env.PORT||3000; fetch('http://127.0.0.1:'+p+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"

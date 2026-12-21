@@ -1,6 +1,11 @@
 import http from 'http';
 import type { FxFetch } from 'libfx/node';
-import { llmRequestsTotal, type ServerConfig } from '@dispatch/platform';
+import {
+  llmLatencySeconds,
+  llmRequestsTotal,
+  withSpan,
+  type ServerConfig,
+} from '@dispatch/platform';
 
 export interface ResolvedLlmEngineConfig {
   provider:
@@ -112,28 +117,52 @@ export async function closeLocalLlmProxy(): Promise<void> {
   await new Promise<void>((resolve) => srv.close(() => resolve()));
 }
 
-export function createDispatchFetch(providerLabel = 'local_openai', model = 'default'): FxFetch {
+export function createDispatchFetch(
+  providerLabel = 'local_openai',
+  model = 'default',
+  role: 'chief' | 'worker' = 'worker',
+): FxFetch {
   return async (input, init) => {
     const headers = new Headers(init?.headers);
     if (!headers.has('User-Agent')) {
       headers.set('User-Agent', 'dispatch-agent/1.0');
     }
-    try {
-      const resp = await globalThis.fetch(input, {
-        ...init,
-        headers,
-        redirect: init?.redirect ?? 'manual',
-      });
-      llmRequestsTotal.inc({
-        provider: providerLabel,
-        model,
-        outcome: resp.ok ? 'ok' : `http_${resp.status}`,
-      });
-      return resp;
-    } catch (err) {
-      llmRequestsTotal.inc({ provider: providerLabel, model, outcome: 'network_error' });
-      throw err;
-    }
+    const startedNs = process.hrtime.bigint();
+    return withSpan(
+      'llm.http_request',
+      {
+        'llm.provider': providerLabel,
+        'llm.model': model,
+        'llm.role': role,
+      },
+      async () => {
+        try {
+          const resp = await globalThis.fetch(input, {
+            ...init,
+            headers,
+            redirect: init?.redirect ?? 'manual',
+          });
+          const outcome = resp.ok ? 'ok' : `http_${resp.status}`;
+          const elapsedSec = Number(process.hrtime.bigint() - startedNs) / 1e9;
+          llmRequestsTotal.inc({ provider: providerLabel, model, role, outcome });
+          llmLatencySeconds.observe({ provider: providerLabel, model, role, outcome }, elapsedSec);
+          return resp;
+        } catch (err) {
+          const elapsedSec = Number(process.hrtime.bigint() - startedNs) / 1e9;
+          llmRequestsTotal.inc({
+            provider: providerLabel,
+            model,
+            role,
+            outcome: 'network_error',
+          });
+          llmLatencySeconds.observe(
+            { provider: providerLabel, model, role, outcome: 'network_error' },
+            elapsedSec,
+          );
+          throw err;
+        }
+      },
+    );
   };
 }
 
@@ -159,7 +188,7 @@ export async function resolveLlmEngineConfig(
       providerLabel: 'gemini',
       model,
       apiKey: config.geminiApiKey,
-      fetch: createDispatchFetch('gemini', model),
+      fetch: createDispatchFetch('gemini', model, role),
     };
   }
 
@@ -177,6 +206,6 @@ export async function resolveLlmEngineConfig(
     providerLabel: 'local_openai',
     model,
     apiKey: config.localLlmApiKey || 'ollama',
-    fetch: createDispatchFetch('local_openai', model),
+    fetch: createDispatchFetch('local_openai', model, role),
   };
 }

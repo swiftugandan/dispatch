@@ -48,10 +48,22 @@ const cleanupActivities = proxyActivities<Pick<AgentActivities, 'clearActiveRunA
 const APPROVAL_WAIT_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const MAX_APPROVAL_LOOPS = 12;
 
-export async function AgentTaskWorkflow(
+export interface AgentTaskWorkflowRuntime {
+  workflowId: string;
+  runSpecialistStep(input: SpecialistStepInput): Promise<SpecialistStepOutput>;
+  clearActiveRun(input: { ownerId: string; taskId: string; runId: string }): Promise<void>;
+  setRunStateHandler(handler: () => AgentTaskWorkflowState): void;
+  setSteerHandler(handler: (payload: SteerSignalPayload) => void): void;
+  setApprovalHandler(handler: (payload: ApprovalSignalPayload) => void): void;
+  waitForApproval(predicate: () => boolean, timeoutMs: number): Promise<boolean>;
+  runNonCancellable<T>(fn: () => Promise<T>): Promise<T>;
+}
+
+export async function executeAgentTaskWorkflow(
   input: AgentTaskWorkflowInput,
+  runtime: AgentTaskWorkflowRuntime,
 ): Promise<AgentTaskWorkflowState> {
-  const wfId = workflowInfo().workflowId;
+  const wfId = runtime.workflowId;
   const state: AgentTaskWorkflowState = {
     runId: input.runId,
     ownerId: input.ownerId,
@@ -69,15 +81,15 @@ export async function AgentTaskWorkflow(
   const queuedSteers: string[] = [];
   let approvalDecision: ApprovalSignalPayload | null = null;
 
-  setHandler(runStateQuery, () => ({ ...state }));
+  runtime.setRunStateHandler(() => ({ ...state }));
 
-  setHandler(steerSignal, (payload: SteerSignalPayload) => {
+  runtime.setSteerHandler((payload: SteerSignalPayload) => {
     if (payload?.guidance?.trim()) {
       queuedSteers.push(payload.guidance.trim());
     }
   });
 
-  setHandler(approvalSignal, (payload: ApprovalSignalPayload) => {
+  runtime.setApprovalHandler((payload: ApprovalSignalPayload) => {
     if (state.pendingApproval && payload?.approvalId === state.pendingApproval.approvalId) {
       approvalDecision = payload;
     }
@@ -94,7 +106,7 @@ export async function AgentTaskWorkflow(
 
       let stepResult: SpecialistStepOutput;
       try {
-        stepResult = await activities.runSpecialistStepActivity({
+        stepResult = await runtime.runSpecialistStep({
           ...input,
           workflowId: wfId,
           stepNumber: state.stepCount,
@@ -129,7 +141,7 @@ export async function AgentTaskWorkflow(
         state.pendingApproval = stepResult.pendingApproval;
         approvalDecision = null;
 
-        const resolvedInTime = await condition(
+        const resolvedInTime = await runtime.waitForApproval(
           () => approvalDecision !== null,
           APPROVAL_WAIT_TIMEOUT_MS,
         );
@@ -166,9 +178,9 @@ export async function AgentTaskWorkflow(
     state.lastError = 'Maximum approval pause/resume cycles reached.';
     return state;
   } finally {
-    await CancellationScope.nonCancellable(() =>
-      cleanupActivities
-        .clearActiveRunActivity({
+    await runtime.runNonCancellable(() =>
+      runtime
+        .clearActiveRun({
           ownerId: input.ownerId,
           taskId: input.taskId,
           runId: input.runId,
@@ -176,4 +188,19 @@ export async function AgentTaskWorkflow(
         .catch(() => {}),
     );
   }
+}
+
+export async function AgentTaskWorkflow(
+  input: AgentTaskWorkflowInput,
+): Promise<AgentTaskWorkflowState> {
+  return executeAgentTaskWorkflow(input, {
+    workflowId: workflowInfo().workflowId,
+    runSpecialistStep: (stepInput) => activities.runSpecialistStepActivity(stepInput),
+    clearActiveRun: (cleanupInput) => cleanupActivities.clearActiveRunActivity(cleanupInput),
+    setRunStateHandler: (handler) => setHandler(runStateQuery, handler),
+    setSteerHandler: (handler) => setHandler(steerSignal, handler),
+    setApprovalHandler: (handler) => setHandler(approvalSignal, handler),
+    waitForApproval: (predicate, timeoutMs) => condition(predicate, timeoutMs),
+    runNonCancellable: (fn) => CancellationScope.nonCancellable(fn),
+  });
 }

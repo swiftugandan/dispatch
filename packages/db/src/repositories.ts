@@ -11,6 +11,7 @@ import {
   type McpConnectorDTO,
   type WorkspaceSettingsDTO,
 } from '@dispatch/contracts';
+import { withSpan } from '@dispatch/platform';
 import { runAdvisoryLockedMigrations } from './migrator.js';
 import {
   agentOverrides,
@@ -91,6 +92,10 @@ export interface DatabaseStore {
   getUserByEmail(email: string): Promise<LocalUserRecord | null>;
   countUsers(): Promise<number>;
   createUser(user: Omit<LocalUserRecord, 'createdAt'>): Promise<LocalUserRecord>;
+  createUserWithSession(
+    user: Omit<LocalUserRecord, 'createdAt'>,
+    session: { id: string; expiresAt: Date },
+  ): Promise<{ user: LocalUserRecord; session: SessionRecord }>;
   ensureLocalOwner(opts: { id: string; email: string; displayName: string }): Promise<LocalUserRecord>;
   createSession(session: { id: string; userId: string; expiresAt: Date }): Promise<SessionRecord>;
   getSession(sessionId: string): Promise<SessionRecord | null>;
@@ -734,6 +739,46 @@ export class DrizzleDatabaseStore implements DatabaseStore {
   createUser(user: Omit<LocalUserRecord, 'createdAt'>) {
     return this.users.create(user);
   }
+  async createUserWithSession(
+    user: Omit<LocalUserRecord, 'createdAt'>,
+    session: { id: string; expiresAt: Date },
+  ): Promise<{ user: LocalUserRecord; session: SessionRecord }> {
+    return withSpan(
+      'db.postgres.create_user_with_session',
+      { 'db.system': 'postgresql', 'db.operation': 'TRANSACTION' },
+      async () =>
+        this.db.transaction(async (tx) => {
+          const [userRow] = await tx
+            .insert(users)
+            .values({
+              id: user.id,
+              email: user.email.trim().toLowerCase(),
+              displayName: user.displayName,
+              passwordHash: user.passwordHash,
+              role: user.role,
+            })
+            .returning();
+          const [sessionRow] = await tx
+            .insert(sessions)
+            .values({
+              id: session.id,
+              userId: userRow.id,
+              expiresAt: session.expiresAt,
+            })
+            .returning();
+          return {
+            user: mapUserRow(userRow),
+            session: {
+              id: sessionRow.id,
+              userId: sessionRow.userId,
+              expiresAt: sessionRow.expiresAt.toISOString(),
+              createdAt: sessionRow.createdAt.toISOString(),
+            },
+          };
+        }),
+      'dispatch.db',
+    );
+  }
   ensureLocalOwner(opts: { id: string; email: string; displayName: string }) {
     return this.users.ensureLocalOwner(opts);
   }
@@ -748,20 +793,27 @@ export class DrizzleDatabaseStore implements DatabaseStore {
   }
 
   async getBoardSnapshot(ownerId: string): Promise<BoardSnapshotRecord> {
-    const [settings, agentOverridesMap, taskList, msgList, connectors] = await Promise.all([
-      this.settings.getWorkspaceSettings(ownerId),
-      this.settings.getAgentOverrides(ownerId),
-      this.tasks.list(ownerId),
-      this.messages.list(ownerId, 100),
-      this.mcp.listConnectors(ownerId),
-    ]);
-    return {
-      settings,
-      agentOverrides: agentOverridesMap,
-      tasks: taskList,
-      messages: msgList,
-      mcpConnectors: connectors,
-    };
+    return withSpan(
+      'db.postgres.get_board_snapshot',
+      { 'db.system': 'postgresql', 'db.operation': 'SELECT' },
+      async () => {
+        const [settings, agentOverridesMap, taskList, msgList, connectors] = await Promise.all([
+          this.settings.getWorkspaceSettings(ownerId),
+          this.settings.getAgentOverrides(ownerId),
+          this.tasks.list(ownerId),
+          this.messages.list(ownerId, 100),
+          this.mcp.listConnectors(ownerId),
+        ]);
+        return {
+          settings,
+          agentOverrides: agentOverridesMap,
+          tasks: taskList,
+          messages: msgList,
+          mcpConnectors: connectors,
+        };
+      },
+      'dispatch.db',
+    );
   }
 
   getWorkspaceSettings(ownerId: string) {
@@ -792,8 +844,28 @@ export class DrizzleDatabaseStore implements DatabaseStore {
   updateTask(ownerId: string, taskId: string, patch: Partial<Omit<BoardTaskDTO, 'id'>>) {
     return this.tasks.update(ownerId, taskId, patch);
   }
-  deleteTask(ownerId: string, taskId: string) {
-    return this.tasks.delete(ownerId, taskId);
+  async deleteTask(ownerId: string, taskId: string): Promise<boolean> {
+    return withSpan(
+      'db.postgres.delete_task',
+      { 'db.system': 'postgresql', 'db.operation': 'TRANSACTION' },
+      async () =>
+        this.db.transaction(async (tx) => {
+          await tx
+            .delete(libfxCheckpoints)
+            .where(
+              and(
+                eq(libfxCheckpoints.ownerId, ownerId),
+                eq(libfxCheckpoints.scopeId, `task:${taskId}`),
+              ),
+            );
+          const deleted = await tx
+            .delete(tasks)
+            .where(and(eq(tasks.id, taskId), eq(tasks.ownerId, ownerId)))
+            .returning({ id: tasks.id });
+          return deleted.length > 0;
+        }),
+      'dispatch.db',
+    );
   }
   listTaskLogs(ownerId: string, taskId: string, limit?: number) {
     return this.tasks.listLogs(ownerId, taskId, limit);

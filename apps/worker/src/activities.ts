@@ -10,7 +10,7 @@ import {
 import type { DatabaseStore } from '@dispatch/db';
 import {
   logger,
-  withSpan,
+  withExtractedSpan,
   type CoordinationStore,
   type ServerConfig,
 } from '@dispatch/platform';
@@ -95,8 +95,9 @@ export function createAgentActivities(deps: AgentActivityDeps) {
         ownerId,
       });
 
-      return withSpan(
+      return withExtractedSpan(
         'temporal.activity.run_specialist_step',
+        input.traceContext,
         {
           'dispatch.owner_id': ownerId,
           'dispatch.task_id': taskId,
@@ -323,7 +324,12 @@ export function createAgentActivities(deps: AgentActivityDeps) {
             }
 
             const result = await turn.result;
-            logUsageMetrics(`worker:${actorId}:${currentTask.code}`, result.usage, llm.model);
+            logUsageMetrics(
+              `worker:${actorId}:${currentTask.code}`,
+              result.usage,
+              llm.model,
+              llm.providerLabel,
+            );
 
             try {
               const cp = await engine.checkpoint();

@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { Redis } from 'ioredis';
 import type { ServerConfig } from './config.js';
+import { withSpan } from './telemetry.js';
 
 export interface StreamEventEntry {
   id: string;
@@ -174,13 +175,20 @@ export class RedisCoordinationStore implements CoordinationStore {
     const id = String(seq);
     const entry: StreamEventEntry = { id, payload };
     const serialized = JSON.stringify(entry);
-    const pipe = this.client.multi();
-    pipe.rpush(listKey, serialized);
-    pipe.ltrim(listKey, -2000, -1);
-    pipe.expire(listKey, ttlSeconds);
-    pipe.expire(seqKey, ttlSeconds);
-    pipe.publish(`dispatch:runpub:${runId}`, serialized);
-    await pipe.exec();
+    await withSpan(
+      'redis.append_run_event',
+      { 'db.system': 'redis', 'db.operation': 'RPUSH+PUBLISH' },
+      async () => {
+        const pipe = this.client.multi();
+        pipe.rpush(listKey, serialized);
+        pipe.ltrim(listKey, -2000, -1);
+        pipe.expire(listKey, ttlSeconds);
+        pipe.expire(seqKey, ttlSeconds);
+        pipe.publish(`dispatch:runpub:${runId}`, serialized);
+        await pipe.exec();
+      },
+      'dispatch.redis',
+    );
     return id;
   }
 
@@ -251,7 +259,14 @@ export class RedisCoordinationStore implements CoordinationStore {
       ownerId,
       timestamp: new Date().toISOString(),
     };
-    await this.client.publish(`dispatch:board:${ownerId}`, JSON.stringify(full));
+    await withSpan(
+      'redis.publish_board_event',
+      { 'db.system': 'redis', 'db.operation': 'PUBLISH', 'dispatch.event_type': event.type },
+      async () => {
+        await this.client.publish(`dispatch:board:${ownerId}`, JSON.stringify(full));
+      },
+      'dispatch.redis',
+    );
   }
 
   async subscribeBoardEvents(
