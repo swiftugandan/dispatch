@@ -1,0 +1,25 @@
+{
+  "name": "@dispatch/runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@dispatch/contracts": "0.1.0",
+    "@dispatch/db": "0.1.0",
+    "@dispatch/platform": "0.1.0",
+    "@temporalio/client": "^1.28.0",
+    "libfx": "^0.0.21",
+    "unkernel": "^0.3.0-261211-8c60aa6"
+  }
+}

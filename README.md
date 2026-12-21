@@ -1,18 +1,41 @@
 # Dispatch — Local-First Agent Operations Board
 
-Dispatch is an open-source, 12-factor agent Kanban board led by **Elena** (Chief of Staff) and four specialized actors (**Sora**, **Marcus**, **Devon**, **Nadia**). It runs **100% locally** with zero cloud accounts using Docker Compose—and deploys unchanged as a single OCI container image to any serverless or Kubernetes platform via environment variables.
+Dispatch is an open-source, 12-factor agent Kanban board led by **Elena** (Chief of Staff) and four specialized actors (**Sora**, **Marcus**, **Devon**, **Nadia**). It runs **100% locally** with zero cloud accounts using Docker Compose—and deploys unchanged via multi-target OCI images to any container or Kubernetes platform through environment variables.
 
-## Architecture
+## Monorepo Architecture
+
+```text
+apps/
+  web/         React 19 + Vite + Tailwind SPA (@dispatch/web)
+  api/         Layered Express HTTP API: routes → services → @dispatch/db (@dispatch/api)
+  worker/      Standalone Temporal Worker & activity runner (@dispatch/worker)
+packages/
+  contracts/   Isomorphic DTOs, Zod schemas, AppError, workflow contracts (@dispatch/contracts)
+  platform/    Config, Pino secret-redacted logs, OTel traces, Prometheus metrics, Redis, S3, SSRF guard (@dispatch/platform)
+  db/          Drizzle ORM schema, SQL migrations, advisory-locked migrator, repositories (@dispatch/db)
+  workflows/   Pure deterministic Temporal workflows + pre-bundler (@dispatch/workflows)
+  runtime/     LLM provider, unkernel/Node sandboxes, MCP vault/guard/OAuth/client, Elena & agent tools (@dispatch/runtime)
+tests/
+  unit/        Pure unit tests (vault, guard, SSRF, auth, sandbox, Drizzle schema, services)
+  integration/ Layered API & backing-store integration tests (Postgres, Redis, MinIO)
+  temporal/    Workflow pause/resume approval signal, retry classification & bundle tests
+  e2e/         Playwright browser end-to-end smoke tests
+```
+
+Strict module boundaries are enforced in both TypeScript composite project references (`tsconfig.build.json`) and ESLint 10 flat-config import rules (`eslint.config.js`).
+
+## Backing Services & Cloud Portability
 
 | Subsystem | 100% Local Default | Cloud-Portable Swap (Env Vars Only) |
 |---|---|---|
-| **Durable State & Encrypted Vault** | PostgreSQL 17 (`DATABASE_URL`) | Cloud SQL / Neon / RDS |
+| **Durable State & Encrypted Vault** | PostgreSQL 17 + Drizzle ORM (`DATABASE_URL`) | Cloud SQL / Neon / RDS |
 | **Auth** | Local Owner or salted `scrypt` (`AUTH_MODE`) | Same (signed `HttpOnly` session cookies) |
 | **Durable Agent Orchestration** | Local Temporal Server + `AgentTaskWorkflow` | Temporal Cloud (`TEMPORAL_API_KEY`) |
 | **Live SSE, Pub/Sub & Locks** | Redis 7 (`REDIS_URL`) | Upstash Redis (`UPSTASH_REDIS_REST_URL`) |
 | **Task Workspace Artifacts** | MinIO (`OBJECT_STORAGE_ENDPOINT`) | AWS S3 / Cloudflare R2 / GCS HMAC |
 | **Agent Code Sandbox** | `unkernel` (Linux Wasm VM) or Node.js (`SANDBOX_RUNTIME`) | Same |
 | **LLM Inference** | Local OpenAI-compatible (Ollama / vLLM / llama.cpp) | Gemini (`LLM_PROVIDER=gemini`) |
+| **Observability** | Pino JSON logs + Prometheus `/metrics` + Grafana LGTM (`--profile observability`) | Any OTLP collector & Prometheus scraper |
 
 ## Quickstart (100% Local)
 
@@ -21,40 +44,37 @@ git clone https://github.com/swiftugandan/dispatch.git
 cd dispatch
 cp .env.example .env
 
-# Boot PostgreSQL, Redis, MinIO, Temporal, Temporal UI, Ollama, Dispatch API & Worker
+# Boot PostgreSQL, Drizzle migrator, Redis, MinIO, Temporal, Ollama, Dispatch API & Worker
 docker compose --profile ollama up --build
 
 # Pull a local tool-calling model (in a second terminal)
 docker compose exec ollama ollama pull qwen2.5-coder:14b
+
+# Optional: add local Grafana LGTM + OpenTelemetry Collector (http://localhost:3005)
+OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 docker compose --profile ollama --profile observability up --build
 ```
 
-Open **http://localhost:3000** for Dispatch, **http://localhost:8233** for the Temporal Workflow UI, and **http://localhost:9001** for the MinIO Console.
+Open **http://localhost:3000** for Dispatch, **http://localhost:8233** for the Temporal Workflow UI, **http://localhost:9001** for the MinIO Console, and **http://localhost:3005** for Grafana LGTM when `--profile observability` is active.
 
-### Using an Already-Running Host Ollama or Gemini
-- **Host Ollama / LM Studio / vLLM:** Run `docker compose up --build` (without `--profile ollama`) and set `LOCAL_LLM_BASE_URL=http://host.docker.internal:11434/v1` in `.env`.
-- **Gemini Cloud:** Set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY=...` in `.env`, then run `docker compose up --build`.
+## Multi-Target OCI Builds & Process Roles
 
-## Multi-Role 12-Factor Container
+`Dockerfile` produces hardened non-root (`uid 10001`) images from a single build graph:
+- `--target migrate` (`DISPATCH_ROLE=migrate`): One-shot advisory-locked Drizzle migration runner (`pg_advisory_lock`).
+- `--target runtime-api` (`DISPATCH_ROLE=api`): Serves the React SPA, `/runtime-config.js`, `/api/health`, `/api/ready`, board REST APIs, SSE streams (`Last-Event-ID` reconnect), and MCP OAuth routes.
+- `--target runtime-worker` (`DISPATCH_ROLE=worker`): Runs the Temporal worker with pre-bundled workflows (`packages/workflows/dist/temporal-workflow-bundle.js`).
+- `--target runtime-all` (`DISPATCH_ROLE=all`, default): Unified local dev / single-container deployment.
 
-One OCI image (`Dockerfile`) runs both processes via `DISPATCH_ROLE`:
-- `DISPATCH_ROLE=api`: Serves the React SPA, `/runtime-config.js`, `/api/health`, `/api/ready`, board REST APIs, SSE streams (`Last-Event-ID` reconnect), and MCP OAuth routes.
-- `DISPATCH_ROLE=worker`: Runs the Temporal worker (`@temporalio/worker`) executing durable `AgentTaskWorkflow` activities, mid-run steering signals, and human MCP approval pauses.
-- `DISPATCH_ROLE=all`: Runs both in one process for local development (`npm run dev`).
-
-## Security Safeguards
-
-- **Authentication:** Salted `crypto.scrypt` password hashes (`timingSafeEqual`), HMAC-SHA256 signed `HttpOnly; SameSite=Lax` session cookies, and Origin CSRF checks.
-- **Credential Vault:** MCP OAuth tokens, Bearer tokens, and custom headers are encrypted at rest in PostgreSQL (`server_vault`) using HKDF-SHA256 + AES-256-GCM bound to `${ownerId}:${connectorId}` AAD.
-- **SSRF & Offline Posture:** Private IPs and link-local metadata endpoints are blocked by default (`MCP_ALLOW_LOCAL_URLS=false`), and `OFFLINE_MODE=true` disables outbound web search/read tools.
-- **Hardened Containers:** Non-root user (`uid 10001`), read-only root filesystem, `cap_drop: [ALL]`, `no-new-privileges`, bounded `tmpfs`, and ephemeral per-run sandboxes synced to S3/MinIO.
-
-## Verification
+## Verification & Development Commands
 
 ```bash
-npm test
-npm run lint
-npm run lint:code
-npm run build
+npm run dev               # Run unified monorepo dev server (Vite + API + Worker) on :3000
+npm run lint              # TypeScript typecheck across all workspaces
+npm run lint:code         # ESLint 10 + architectural module-boundary checks
+npm run build             # Composite package builds + Vite SPA + Temporal workflow bundle
+npm run db:generate       # Generate Drizzle SQL migrations from packages/db/src/schema.ts
+npm run db:migrate        # Run advisory-locked Drizzle migrations
+npm test                  # Run unit, integration, and Temporal workflow test suites
+npm run test:e2e          # Run Playwright E2E smoke suite
 ```
 
 ## Licensing

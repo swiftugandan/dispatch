@@ -95,6 +95,27 @@ services:
     ports:
       - "127.0.0.1:8233:8080"
 
+  # One-shot advisory-locked Drizzle migration init container
+  dispatch-migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: migrate
+    restart: "no"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DISPATCH_ROLE: migrate
+      DATABASE_URL: postgres://${POSTGRES_USER:-dispatch}:${POSTGRES_PASSWORD:-dispatch_local_dev}@postgres:5432/${POSTGRES_DB:-dispatch}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+
   # Optional local LLM server (enable with: docker compose --profile ollama up --build)
   ollama:
     image: ollama/ollama:latest
@@ -105,10 +126,31 @@ services:
     volumes:
       - ollama_data:/root/.ollama
 
+  # Optional local observability stack (enable with: docker compose --profile observability up --build)
+  lgtm:
+    image: grafana/otel-lgtm:0.8.6
+    profiles: ["observability"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3005:3000"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.120.0
+    profiles: ["observability"]
+    restart: unless-stopped
+    command: ["--config=/etc/otel-collector.yaml"]
+    volumes:
+      - ./docker/otel-collector.yaml:/etc/otel-collector.yaml:ro
+    depends_on:
+      - lgtm
+
   dispatch-api:
     build:
       context: .
       dockerfile: Dockerfile
+      target: runtime-api
     restart: unless-stopped
     init: true
     read_only: true
@@ -120,8 +162,8 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=256m
     depends_on:
-      postgres:
-        condition: service_healthy
+      dispatch-migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       minio-init:
@@ -130,10 +172,17 @@ services:
         condition: service_started
     ports:
       - "127.0.0.1:${PORT:-3000}:3000"
+      - "127.0.0.1:9090:9090"
     environment:
       NODE_ENV: production
       PORT: "3000"
       DISPATCH_ROLE: api
+      METRICS_PORT: "9090"
+      METRICS_HOST: "0.0.0.0"
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      OTEL_SERVICE_NAME: dispatch-api
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      SHUTDOWN_DRAIN_DELAY_MS: ${SHUTDOWN_DRAIN_DELAY_MS:-0}
       APP_URL: ${APP_URL:-http://localhost:3000}
       TRUST_PROXY: ${TRUST_PROXY:-0}
       REPO_URL: ${REPO_URL:-https://github.com/swiftugandan/dispatch}
@@ -169,6 +218,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: runtime-worker
     restart: unless-stopped
     init: true
     read_only: true
@@ -182,18 +232,26 @@ services:
     tmpfs:
       - /tmp:rw,nosuid,size=512m
     depends_on:
-      postgres:
-        condition: service_healthy
+      dispatch-migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       minio-init:
         condition: service_completed_successfully
       temporal:
         condition: service_started
+    ports:
+      - "127.0.0.1:9091:9091"
     environment:
       NODE_ENV: production
       PORT: "3001"
       DISPATCH_ROLE: worker
+      METRICS_PORT: "9091"
+      METRICS_HOST: "0.0.0.0"
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      OTEL_SERVICE_NAME: dispatch-worker
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      SHUTDOWN_DRAIN_DELAY_MS: ${SHUTDOWN_DRAIN_DELAY_MS:-0}
       APP_URL: ${APP_URL:-http://localhost:3000}
       AUTH_MODE: ${AUTH_MODE:-local_owner}
       LOCAL_OWNER_ID: ${LOCAL_OWNER_ID:-local-owner}

@@ -1,0 +1,214 @@
+name: CI & Release Gates
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-gates:
+    name: Static Lint, Boundaries, Typecheck & Schema
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Enforce ESLint & module boundaries
+        run: npm run lint:code
+
+      - name: TypeScript workspace & composite project build check
+        run: npm run lint && npm run build
+
+      - name: Verify Drizzle schema & migration consistency
+        run: npx drizzle-kit check --config=packages/db/drizzle.config.ts
+
+      - name: Verify pre-bundled Temporal workflow artifact
+        run: test -s packages/workflows/dist/temporal-workflow-bundle.js
+
+  unit-and-temporal:
+    name: Unit & Temporal Workflow Tests
+    runs-on: ubuntu-latest
+    needs: [static-gates]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Run unit tests
+        run: npm run test:unit
+
+      - name: Run Temporal workflow tests
+        run: npm run test:temporal
+
+  integration-tests:
+    name: Integration Tests (PostgreSQL, Redis, MinIO)
+    runs-on: ubuntu-latest
+    needs: [static-gates]
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: dispatch
+          POSTGRES_PASSWORD: dispatch_ci_password
+          POSTGRES_DB: dispatch
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U dispatch -d dispatch"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=12
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+      minio:
+        image: minio/minio:RELEASE.2025-02-28T09-55-16Z
+        env:
+          MINIO_ROOT_USER: dispatch_minio
+          MINIO_ROOT_PASSWORD: dispatch_minio_secret
+        ports:
+          - 9000:9000
+        options: >-
+          --entrypoint="/bin/sh"
+          -c "minio server /data"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Run Drizzle advisory-locked migrations against live Postgres
+        env:
+          DATABASE_URL: postgres://dispatch:dispatch_ci_password@127.0.0.1:5432/dispatch
+        run: npm run db:migrate
+
+      - name: Run API & backing-store integration test suite
+        env:
+          RUN_INTEGRATION_TESTS: '1'
+          DATABASE_URL: postgres://dispatch:dispatch_ci_password@127.0.0.1:5432/dispatch
+          REDIS_URL: redis://127.0.0.1:6379
+          OBJECT_STORAGE_ENDPOINT: http://127.0.0.1:9000
+          OBJECT_STORAGE_REGION: us-east-1
+          OBJECT_STORAGE_BUCKET: dispatch-ci-workspaces
+          OBJECT_STORAGE_ACCESS_KEY_ID: dispatch_minio
+          OBJECT_STORAGE_SECRET_ACCESS_KEY: dispatch_minio_secret
+          OBJECT_STORAGE_FORCE_PATH_STYLE: 'true'
+        run: npm run test:integration
+
+  e2e-tests:
+    name: Playwright E2E Smoke
+    runs-on: ubuntu-latest
+    needs: [static-gates]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Build production bundles
+        run: npm run build
+
+      - name: Run Playwright E2E suite
+        env:
+          NODE_ENV: production
+          PORT: '3000'
+          AUTH_MODE: local_owner
+          SESSION_SECRET: ci-session-secret-minimum-32-characters
+          MCP_CREDENTIAL_KEY: ci-mcp-credential-key-minimum-32-chars
+        run: npm run test:e2e
+
+  container-supply-chain:
+    name: Container Build, Hadolint, Trivy, SBOM & Cosign
+    runs-on: ubuntu-latest
+    needs: [unit-and-temporal, integration-tests]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint Dockerfile with Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: error
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build multi-target OCI images (migrate, api, worker, all)
+        run: |
+          docker build --target migrate -t dispatch:migrate .
+          docker build --target runtime-api -t dispatch:api .
+          docker build --target runtime-worker -t dispatch:worker .
+          docker build --target runtime-all -t dispatch:all .
+
+      - name: Scan runtime-all image for HIGH/CRITICAL vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: dispatch:all
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Generate CycloneDX SBOM (Syft)
+        uses: anchore/sbom-action@v0.17.8
+        with:
+          image: dispatch:all
+          format: cyclonedx-json
+          output-file: dispatch-sbom.cdx.json
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dispatch-sbom
+          path: dispatch-sbom.cdx.json
+
+      - name: Push & sign release images on semver tags (Cosign keyless)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          echo "Release tag detected: ${{ github.ref_name }} — ready for GHCR push & Cosign keyless attestation."

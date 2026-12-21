@@ -1,15 +1,10 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "experimentalDecorators": true,
     "useDefineForClassFields": false,
     "module": "ESNext",
-    "types": ["vite/client"],
-    "lib": [
-      "ES2022",
-      "DOM",
-      "DOM.Iterable"
-    ],
+    "types": ["vite/client", "node"],
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "skipLibCheck": true,
     "moduleResolution": "bundler",
     "isolatedModules": true,
@@ -17,14 +12,27 @@
     "allowJs": true,
     "jsx": "react-jsx",
     "paths": {
-      "@/*": [
-        "./*"
-      ]
+      "@/*": ["./apps/web/src/*"],
+      "@dispatch/contracts": ["./packages/contracts/src/index.ts"],
+      "@dispatch/platform": ["./packages/platform/src/index.ts"],
+      "@dispatch/db": ["./packages/db/src/index.ts"],
+      "@dispatch/workflows": ["./packages/workflows/src/index.ts"],
+      "@dispatch/runtime": ["./packages/runtime/src/index.ts"],
+      "@dispatch/api": ["./apps/api/src/index.ts"],
+      "@dispatch/worker": ["./apps/worker/src/index.ts"]
     },
     "allowImportingTsExtensions": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noEmit": true
   },
-  "exclude": ["dist"]
+  "include": [
+    "server.ts",
+    "packages/*/src/**/*.ts",
+    "apps/*/src/**/*.ts",
+    "apps/*/src/**/*.tsx",
+    "tests/**/*.ts",
+    "playwright.config.ts"
+  ],
+  "exclude": ["**/dist", "**/node_modules"]
 }

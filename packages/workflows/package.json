@@ -1,0 +1,33 @@
+{
+  "name": "@dispatch/workflows",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    },
+    "./workflows": {
+      "types": "./dist/workflows.d.ts",
+      "development": "./src/workflows.ts",
+      "default": "./dist/workflows.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "build:workflows": "tsx --conditions=development src/bundle.ts",
+    "typecheck": "tsc --noEmit",
+    "clean": "rm -rf dist tsconfig.tsbuildinfo"
+  },
+  "dependencies": {
+    "@dispatch/contracts": "0.1.0",
+    "@temporalio/workflow": "^1.28.0"
+  },
+  "devDependencies": {
+    "@temporalio/worker": "^1.28.0"
+  }
+}

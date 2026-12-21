@@ -3,21 +3,26 @@ import express from 'express';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createApp } from './server/app.ts';
-import { loadServerConfig } from './server/infra/config.ts';
+import { createApp } from '@dispatch/api';
+import { createDrizzleDatabase, type DatabaseStore } from '@dispatch/db';
 import {
-  RedisCoordinationStore,
-  UpstashCoordinationStore,
+  createCoordinationStore,
+  createWorkspaceObjectStore,
+  initTelemetry,
+  loadServerConfig,
+  logger,
+  startInternalMetricsServer,
   type CoordinationStore,
-} from './server/infra/coordination.ts';
-import { PostgresDatabaseStore, type DatabaseStore } from './server/infra/database.ts';
-import { closeLocalLlmProxy } from './server/infra/llmProvider.ts';
-import { logger } from './server/infra/logger.ts';
-import { S3WorkspaceObjectStore, type WorkspaceObjectStore } from './server/infra/objectStorage.ts';
-import { createSandboxExecutor } from './server/infra/sandboxExecutor.ts';
-import { PostgresMcpVaultStore } from './server/mcpVault.ts';
-import { TemporalClientOrchestrator, type TemporalOrchestrator } from './server/temporal/client.ts';
-import { startTemporalWorker, type RunningTemporalWorker } from './server/temporal/worker.ts';
+  type WorkspaceObjectStore,
+} from '@dispatch/platform';
+import {
+  PostgresMcpVaultStore,
+  TemporalClientOrchestrator,
+  closeLocalLlmProxy,
+  createSandboxExecutor,
+  type TemporalOrchestrator,
+} from '@dispatch/runtime';
+import { startTemporalWorker, type RunningTemporalWorker } from '@dispatch/worker';
 
 dotenv.config();
 
@@ -28,10 +33,31 @@ async function bootstrap() {
   const config = loadServerConfig();
   const log = logger.child({ role: config.role });
 
-  // 1. Initialize PostgreSQL store (if DATABASE_URL is configured)
+  // Dedicated one-shot advisory-locked migration role (for init containers / CLI)
+  if (config.role === 'migrate') {
+    if (!config.databaseUrl) {
+      throw new Error('DATABASE_URL is required when DISPATCH_ROLE=migrate.');
+    }
+    const migrateDb = createDrizzleDatabase(config.databaseUrl);
+    try {
+      await migrateDb.migrate();
+    } finally {
+      await migrateDb.close();
+    }
+    log.info('dispatch_migrations_complete');
+    process.exit(0);
+  }
+
+  // 1. Initialize OpenTelemetry SDK (no-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset)
+  const telemetry = initTelemetry({
+    otelServiceName: config.otelServiceName,
+    otelExporterEndpoint: config.otelExporterEndpoint,
+  });
+
+  // 2. Initialize PostgreSQL via Drizzle ORM + advisory-locked migrations
   let db: DatabaseStore | null = null;
   if (config.databaseUrl) {
-    db = new PostgresDatabaseStore(config.databaseUrl, {
+    db = createDrizzleDatabase(config.databaseUrl, {
       chiefModel: config.defaultChiefModel,
       workerModel: config.defaultWorkerModel,
     });
@@ -47,38 +73,21 @@ async function bootstrap() {
     });
   }
 
-  // 2. Initialize Redis / Upstash coordination store
-  let coord: CoordinationStore | null = null;
-  if (config.redisUrl) {
-    coord = new RedisCoordinationStore(config.redisUrl);
-    log.info('coordination_initialized', { backend: 'redis' });
-  } else if (config.upstashRedisRestUrl && config.upstashRedisRestToken) {
-    coord = new UpstashCoordinationStore(
-      config.upstashRedisRestUrl,
-      config.upstashRedisRestToken,
-    );
-    log.info('coordination_initialized', { backend: 'upstash' });
+  // 3. Initialize Redis / Upstash coordination store
+  const coord: CoordinationStore | null = createCoordinationStore(config);
+  if (coord) {
+    log.info('coordination_initialized', {
+      backend: config.redisUrl ? 'redis' : 'upstash',
+    });
   } else {
     log.warn('coordination_not_configured', {
       hint: 'Set REDIS_URL (or UPSTASH_REDIS_REST_URL) for SSE streams, Pub/Sub, and distributed locks.',
     });
   }
 
-  // 3. Initialize S3-compatible object storage (MinIO / S3 / GCS HMAC / R2)
-  let objectStore: WorkspaceObjectStore | null = null;
-  if (
-    config.objectStorageBucket &&
-    config.objectStorageAccessKeyId &&
-    config.objectStorageSecretAccessKey
-  ) {
-    objectStore = new S3WorkspaceObjectStore({
-      endpoint: config.objectStorageEndpoint || undefined,
-      region: config.objectStorageRegion,
-      bucket: config.objectStorageBucket,
-      accessKeyId: config.objectStorageAccessKeyId,
-      secretAccessKey: config.objectStorageSecretAccessKey,
-      forcePathStyle: config.objectStorageForcePathStyle,
-    });
+  // 4. Initialize S3-compatible object storage (MinIO / S3 / GCS HMAC / R2)
+  const objectStore: WorkspaceObjectStore | null = createWorkspaceObjectStore(config);
+  if (objectStore) {
     log.info('object_storage_initialized', {
       bucket: config.objectStorageBucket,
       endpoint: config.objectStorageEndpoint || 'aws-default',
@@ -89,7 +98,7 @@ async function bootstrap() {
     });
   }
 
-  // 4. Initialize Temporal Client Orchestrator
+  // 5. Initialize Temporal Client Orchestrator
   let temporal: TemporalOrchestrator | null = null;
   if (config.temporalAddress) {
     temporal = new TemporalClientOrchestrator(config);
@@ -106,7 +115,14 @@ async function bootstrap() {
 
   const vault = db ? new PostgresMcpVaultStore(db, config.mcpCredentialKey) : null;
 
-  // 5. Start Temporal Worker when DISPATCH_ROLE is 'worker' or 'all'
+  // 6. Start isolated internal Prometheus metrics server (never mounted on public HTTP port)
+  const metricsServer = await startInternalMetricsServer({
+    metricsPort: config.metricsPort,
+    metricsHost: config.metricsHost,
+    metricsToken: config.metricsToken,
+  });
+
+  // 7. Start Temporal Worker when DISPATCH_ROLE is 'worker' or 'all'
   let runningWorker: RunningTemporalWorker | null = null;
   const shouldRunWorker = config.role === 'worker' || config.role === 'all';
   if (shouldRunWorker) {
@@ -133,7 +149,7 @@ async function bootstrap() {
     }
   }
 
-  // 6. Start HTTP Server (full API + SPA for 'api'/'all', or lightweight probe server for 'worker')
+  // 8. Start HTTP Server (full API + SPA for 'api'/'all', or lightweight probe server for 'worker')
   let httpServer: http.Server | null = null;
   let markDraining = () => {};
 
@@ -173,12 +189,13 @@ async function bootstrap() {
     if (!isProd) {
       const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
+        configFile: path.resolve(__dirname, 'apps/web/vite.config.ts'),
         server: { middlewareMode: true },
         appType: 'spa',
       });
       app.use(vite.middlewares);
     } else {
-      const distDir = path.resolve(__dirname, 'dist');
+      const distDir = path.resolve(__dirname, 'apps/web/dist');
       app.use(
         '/assets',
         express.static(path.join(distDir, 'assets'), {
@@ -209,11 +226,12 @@ async function bootstrap() {
         llmProvider: config.llmProvider,
         sandboxRuntime: config.sandboxRuntime,
         offlineMode: config.offlineMode,
+        metricsPort: config.metricsPort,
       });
     });
   }
 
-  // 7. 12-Factor Graceful Shutdown Drain on SIGTERM / SIGINT
+  // 9. Ordered 12-Factor Graceful Shutdown Drain on SIGTERM / SIGINT
   let shuttingDown = false;
   const handleShutdown = async (signalName: string) => {
     if (shuttingDown) return;
@@ -224,8 +242,12 @@ async function bootstrap() {
     const forceTimer = setTimeout(() => {
       log.error('shutdown_forced_timeout');
       process.exit(1);
-    }, 15_000);
+    }, 20_000);
     forceTimer.unref?.();
+
+    if (config.shutdownDrainDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, config.shutdownDrainDelayMs));
+    }
 
     if (runningWorker) {
       await runningWorker.shutdown().catch(() => {});
@@ -236,12 +258,13 @@ async function bootstrap() {
         (httpServer as { closeAllConnections?: () => void }).closeAllConnections?.();
       });
     }
-    await Promise.allSettled([
-      closeLocalLlmProxy(),
-      temporal?.close(),
-      coord?.close(),
-      db?.close(),
-    ]);
+    await closeLocalLlmProxy().catch(() => {});
+    // Flush OTel spans BEFORE closing backing pools
+    await telemetry.shutdown().catch(() => {});
+    if (metricsServer) {
+      await metricsServer.close().catch(() => {});
+    }
+    await Promise.allSettled([temporal?.close(), coord?.close(), db?.close()]);
 
     clearTimeout(forceTimer);
     log.info('shutdown_complete');

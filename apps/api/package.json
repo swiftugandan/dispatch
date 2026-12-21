@@ -1,0 +1,28 @@
+{
+  "name": "@dispatch/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/server.js"
+  },
+  "dependencies": {
+    "@dispatch/contracts": "0.1.0",
+    "@dispatch/db": "0.1.0",
+    "@dispatch/platform": "0.1.0",
+    "@dispatch/runtime": "0.1.0",
+    "cookie-parser": "^1.4.7",
+    "express": "^4.21.2",
+    "libfx": "^0.0.21",
+    "zod": "^4.6.7"
+  }
+}
