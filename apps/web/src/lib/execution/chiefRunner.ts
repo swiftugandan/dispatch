@@ -1,7 +1,7 @@
 import { streamSsePost } from '../sse';
 import {
   appendTaskLog,
-  createTaskDoc,
+  createTask,
   moveTaskColumn,
   saveChiefMessage,
   updateTaskAssignment,
@@ -334,7 +334,7 @@ async function applyChiefBoardMutation(opts: {
           ? `${ACTOR_ROSTER[m.assigneeId].name} starting…`
           : `Assigned to ${ACTOR_ROSTER[m.assigneeId].name}`;
     const nextOrder = turnTasksById.size + 1;
-    const newId = await createTaskDoc(uid, {
+    const newId = await createTask(uid, {
       code: m.code,
       title: m.title,
       description: m.description,

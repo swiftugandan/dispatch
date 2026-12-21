@@ -26,10 +26,12 @@ const AdminSettingsModal = lazy(() =>
   import('./components/AdminSettingsModal').then((m) => ({ default: m.AdminSettingsModal })),
 );
 const NewTaskModal = lazy(() =>
-  import('./components/TaskModals').then((m) => ({ default: m.NewTaskModal })),
+  import('./components/tasks/NewTaskModal').then((m) => ({ default: m.NewTaskModal })),
 );
 const TaskInspectorDrawer = lazy(() =>
-  import('./components/TaskModals').then((m) => ({ default: m.TaskInspectorDrawer })),
+  import('./components/tasks/TaskInspectorDrawer').then((m) => ({
+    default: m.TaskInspectorDrawer,
+  })),
 );
 
 /** Leaf wrapper subscribing to WorkerStreamContext so WorkspaceShell never re-renders on worker tokens. */

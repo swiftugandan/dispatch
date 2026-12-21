@@ -1,6 +1,6 @@
 {
   "name": "Dispatch",
-  "description": "A visual Kanban board for AI agents led by a Chief of Staff, powered by libfx, Gemini, and Firestore.",
+  "description": "A 100% local-first, 12-factor agent Kanban board led by a Chief of Staff, powered by libfx, Temporal, PostgreSQL, Redis, and unkernel.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

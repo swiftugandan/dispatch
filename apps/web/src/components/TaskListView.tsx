@@ -31,8 +31,10 @@ const PRIORITY_TEXT: Record<PriorityLevel, string> = {
 };
 
 function formatShortTime(ts: StoredTask['updatedAt']): string {
-  if (!ts || typeof ts.toDate !== 'function') return '—';
-  return formatRelativeTime(ts.toDate().getTime());
+  if (!ts) return '—';
+  const ms = Date.parse(ts);
+  if (Number.isNaN(ms)) return '—';
+  return formatRelativeTime(ms);
 }
 
 export function TaskListView({

@@ -11,22 +11,96 @@ import {
   type PriorityLevel,
   type WorkspaceSettingsDTO,
 } from '@dispatch/contracts';
-import {
-  clamp,
-  clampOrder,
-  clampRevisionCount,
-  sanitizeCode,
-  sanitizeMcpSlug,
-  toStoredTimestamp,
-  type AuthMeResponse,
-  type LocalUser,
-  type StoredMcpConnector,
-  type StoredMessage,
-  type StoredTask,
-  type StoredTaskLog,
-} from './store/common';
 
-export * from './store/common';
+export interface LocalUser {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: 'owner' | 'member';
+  authMode: 'local_owner' | 'local_password';
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  authMode: 'local_owner' | 'local_password';
+  databaseReady: boolean;
+  hasUsers: boolean;
+  user: LocalUser | null;
+}
+
+export interface StoredTask extends BoardTaskDTO {
+  ownerId: string;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface StoredTaskLog {
+  id: string;
+  ownerId: string;
+  taskId: string;
+  actorId: ActorId;
+  kind: LogKind;
+  title: string;
+  detail: string;
+  createdAt: string | null;
+}
+
+export interface StoredMessage {
+  id: string;
+  ownerId: string;
+  role: 'human' | 'chief';
+  content: string;
+  actions: string[];
+  createdAt: string | null;
+}
+
+export interface StoredProfile {
+  ownerId: string;
+  displayName: string;
+  seeded: boolean;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface StoredMcpConnector extends McpConnectorDTO {
+  ownerId: string;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export function clamp(text: string, max: number): string {
+  return text.slice(0, max);
+}
+
+export function sanitizeCode(raw: string): string {
+  const cleaned = raw.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 16);
+  return cleaned || 'D-01';
+}
+
+export function sanitizeMcpSlug(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32);
+  return cleaned || 'connector';
+}
+
+export function clampOrder(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.min(1_000_000, Math.max(-1_000_000, val));
+}
+
+export function clampRevisionCount(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.min(100, Math.max(0, Math.round(val)));
+}
+
+export function parseIsoMillis(value?: string | null): number | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? null : ms;
+}
 
 export interface BoardSnapshotResponse {
   tasks: StoredTask[];
@@ -103,8 +177,8 @@ function hydrateTask(ownerId: string, raw: RawServerTask): StoredTask {
     revisionCount: raw.revisionCount ?? 0,
     order: raw.order ?? 0,
     ownerId: raw.ownerId || ownerId,
-    createdAt: toStoredTimestamp(raw.createdAt),
-    updatedAt: toStoredTimestamp(raw.updatedAt),
+    createdAt: raw.createdAt ?? null,
+    updatedAt: raw.updatedAt ?? null,
   };
 }
 
@@ -120,7 +194,7 @@ function hydrateMessage(ownerId: string, raw: RawServerMessage): StoredMessage {
     role: raw.sender === 'human' ? 'human' : 'chief',
     content: raw.content,
     actions,
-    createdAt: toStoredTimestamp(raw.createdAt),
+    createdAt: raw.createdAt ?? null,
   };
 }
 
@@ -192,7 +266,7 @@ export async function seedSampleBoard(ownerId: string): Promise<BoardSnapshotRes
 
 // --- Tasks CRUD ---
 
-export async function createTaskDoc(
+export async function createTask(
   _ownerId: string,
   input: {
     code: string;
@@ -303,7 +377,7 @@ export async function updateTaskDetails(
   });
 }
 
-export async function deleteTaskDoc(_ownerId: string, taskId: string): Promise<void> {
+export async function deleteTask(_ownerId: string, taskId: string): Promise<void> {
   await apiJson<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(taskId)}`, {
     method: 'DELETE',
   });
@@ -324,7 +398,7 @@ export async function loadTaskLogs(ownerId: string, taskId: string): Promise<Sto
     kind: row.kind,
     title: row.title,
     detail: row.detail,
-    createdAt: toStoredTimestamp(row.createdAt),
+    createdAt: row.createdAt ?? null,
   }));
 }
 

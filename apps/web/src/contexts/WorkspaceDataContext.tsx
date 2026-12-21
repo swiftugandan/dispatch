@@ -11,10 +11,10 @@ import {
 } from 'react';
 import {
   appendTaskLog,
-  createTaskDoc,
+  createTask,
   deleteAgentOverride,
   deleteMcpConnector,
-  deleteTaskDoc,
+  deleteTask as deleteTaskApi,
   fetchAuthMe,
   fetchBoardSnapshot,
   loginLocalAccount,
@@ -347,7 +347,7 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
   const addBacklogTask = useCallback(
     async (data: { title: string; description: string; priority: PriorityLevel }) => {
       if (!uid) return;
-      await createTaskDoc(uid, {
+      await createTask(uid, {
         code: generateNextTaskCode(tasksRef.current),
         title: data.title,
         description: data.description,
@@ -433,7 +433,7 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
     async (taskId: string) => {
       if (!uid) return;
       try {
-        await deleteTaskDoc(uid, taskId);
+        await deleteTaskApi(uid, taskId);
         setTasks((prev) => prev.filter((t) => t.id !== taskId));
         pushToast('success', 'Card deleted.');
       } catch (err) {
@@ -448,7 +448,7 @@ export function WorkspaceDataProvider({ children }: { children: ReactNode }) {
     if (!uid) return;
     const doneTasks = tasksRef.current.filter((t) => t.column === 'done');
     for (const doneTask of doneTasks) {
-      await deleteTaskDoc(uid, doneTask.id);
+      await deleteTaskApi(uid, doneTask.id);
     }
     await refreshBoard();
   }, [uid, refreshBoard]);

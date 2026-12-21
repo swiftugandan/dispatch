@@ -375,9 +375,9 @@ export function ChiefDock({
                 )}
               </div>
 
-              {msg.role === 'human' && msg.createdAt && (
+              {msg.role === 'human' && msg.createdAt && !Number.isNaN(Date.parse(msg.createdAt)) && (
                 <span className="mt-1 px-1 text-[10.5px] text-[#64748B] tabular-nums">
-                  {formatRelativeTime(msg.createdAt.toMillis())}
+                  {formatRelativeTime(Date.parse(msg.createdAt))}
                 </span>
               )}
 
@@ -405,9 +405,9 @@ export function ChiefDock({
                         </p>
                       );
                     })}
-                    {msg.createdAt && (
+                    {msg.createdAt && !Number.isNaN(Date.parse(msg.createdAt)) && (
                       <span className="block text-[10.5px] text-[#64748B] tabular-nums">
-                        {formatRelativeTime(msg.createdAt.toMillis())}
+                        {formatRelativeTime(Date.parse(msg.createdAt))}
                       </span>
                     )}
                   </div>

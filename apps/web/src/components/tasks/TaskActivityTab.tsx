@@ -4,8 +4,10 @@ import { ACTOR_ROSTER } from '@dispatch/contracts';
 import type { StoredTaskLog } from '../../lib/store';
 
 function formatLogTime(ts: StoredTaskLog['createdAt']): string {
-  if (!ts || typeof ts.toDate !== 'function') return '';
-  return ts.toDate().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  if (!ts) return '';
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
 }
 
 interface TaskActivityTabProps {
