@@ -1,6 +1,8 @@
-import { useState } from 'react';
-import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
+import { useEffect, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import { ArrowRight, ArrowUpRight, Menu, ShieldCheck, Terminal, GitBranch, Search, X } from 'lucide-react';
+import heroStudioImage from '../assets/images/hero_dispatch_studio_1797842706909.jpg';
+import craftDetailImage from '../assets/images/dispatch_craft_detail_1797842707777.jpg';
 import { ACTOR_PORTRAITS } from '../lib/actors';
 import {
   ACTOR_ROSTER,
@@ -10,9 +12,6 @@ import {
   type ActorId,
   type ColumnId,
 } from '../shared/types';
-
-const HERO_STUDIO_IMAGE = '/src/assets/images/hero_dispatch_studio_1797842706909.jpg';
-const CRAFT_DETAIL_IMAGE = '/src/assets/images/dispatch_craft_detail_1797842707777.jpg';
 
 const EASE_LONDON: [number, number, number, number] = [0.22, 1, 0.36, 1];
 
@@ -77,14 +76,20 @@ function EditorialImage({
   className = '',
   imgClassName = '',
   fallbackLabel,
+  priority = false,
 }: {
   src: string;
   alt: string;
   className?: string;
   imgClassName?: string;
   fallbackLabel: string;
+  priority?: boolean;
 }) {
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
 
   return (
     <div className={`relative overflow-hidden bg-[#EAECEF] ${className}`}>
@@ -92,12 +97,14 @@ function EditorialImage({
         <img
           src={src}
           alt={alt}
-          referrerPolicy="no-referrer"
+          loading={priority ? 'eager' : 'lazy'}
+          decoding="async"
+          fetchPriority={priority ? 'high' : 'auto'}
           onError={() => setFailed(true)}
-          className={`w-full h-full object-cover ${imgClassName}`}
+          className={`absolute inset-0 w-full h-full object-cover ${imgClassName}`}
         />
       ) : (
-        <div className="w-full h-full flex items-center justify-center bg-[#E5E7EB] text-[#4B5563] text-sm font-medium tracking-tight p-6 text-center">
+        <div className="absolute inset-0 flex items-center justify-center bg-[#E5E7EB] text-[#4B5563] text-sm font-medium tracking-tight p-6 text-center">
           {fallbackLabel}
         </div>
       )}
@@ -120,8 +127,7 @@ export function LandingPage({ isSignedIn = false, signingIn, authError, onSignIn
     : 'Sign in';
 
   return (
-    <MotionConfig reducedMotion="user">
-      <div id="top" className="min-h-screen w-full overflow-x-clip bg-[#F6F7F8] text-[#111318] flex flex-col">
+    <div id="top" className="min-h-screen w-full overflow-x-clip bg-[#F6F7F8] text-[#111318] flex flex-col">
         {/* Top Bar Contract: strictly 3 balanced zones, single line, zero clutter */}
         <header className="sticky top-0 z-40 h-14 sm:h-16 bg-white/92 backdrop-blur-md border-b border-[#E2E5E9]">
           <div className="max-w-[1380px] mx-auto h-full px-4 sm:px-6 md:px-10 lg:px-12 flex items-center justify-between gap-4 md:gap-8">
@@ -291,11 +297,12 @@ export function LandingPage({ isSignedIn = false, signingIn, authError, onSignIn
               >
                 <div className="border border-[#DDE1E6] bg-white">
                   <EditorialImage
-                    src={HERO_STUDIO_IMAGE}
+                    src={heroStudioImage}
                     alt="Five unprinted cotton folios arranged in sequence along a pale oak table in a north-lit London studio"
                     className="w-full aspect-[4/3] sm:aspect-[16/9] lg:aspect-[21/9] max-h-[600px]"
                     imgClassName="object-center"
                     fallbackLabel="Dispatch Studio — Five-stage agent workflow"
+                    priority
                   />
                 </div>
 
@@ -318,7 +325,7 @@ export function LandingPage({ isSignedIn = false, signingIn, authError, onSignIn
                 <motion.div
                   initial={{ opacity: 0, y: 16 }}
                   whileInView={{ opacity: 1, y: 0 }}
-                  viewport={{ once: true, amount: 0.2 }}
+                  viewport={{ once: true, amount: 'some' }}
                   transition={{ duration: 0.55, ease: EASE_LONDON }}
                   className="lg:col-span-4"
                 >
@@ -348,7 +355,7 @@ export function LandingPage({ isSignedIn = false, signingIn, authError, onSignIn
                       key={step.index}
                       initial={{ opacity: 0, y: 14 }}
                       whileInView={{ opacity: 1, y: 0 }}
-                      viewport={{ once: true, amount: 0.2 }}
+                      viewport={{ once: true, amount: 'some' }}
                       transition={{ duration: 0.5, delay: idx * 0.06, ease: EASE_LONDON }}
                       className="grid grid-cols-1 sm:grid-cols-12 gap-4 sm:gap-8 py-8 border-b border-[#E2E5E9] items-baseline"
                     >
@@ -372,7 +379,7 @@ export function LandingPage({ isSignedIn = false, signingIn, authError, onSignIn
               <motion.div
                 initial={{ opacity: 0, y: 18 }}
                 whileInView={{ opacity: 1, y: 0 }}
-                viewport={{ once: true, amount: 0.15 }}
+                viewport={{ once: true, amount: 'some' }}
                 transition={{ duration: 0.6, ease: EASE_LONDON }}
                 className="mt-16 lg:mt-20 pt-10 border-t border-[#E2E5E9]"
               >
@@ -456,7 +463,7 @@ export function LandingPage({ isSignedIn = false, signingIn, authError, onSignIn
               <motion.article
                 initial={{ opacity: 0, y: 16 }}
                 whileInView={{ opacity: 1, y: 0 }}
-                viewport={{ once: true, amount: 0.15 }}
+                viewport={{ once: true, amount: 'some' }}
                 transition={{ duration: 0.55, ease: EASE_LONDON }}
                 className="grid grid-cols-1 md:grid-cols-12 bg-white border border-[#E2E5E9] mb-6"
               >
@@ -521,7 +528,7 @@ export function LandingPage({ isSignedIn = false, signingIn, authError, onSignIn
                       key={workerId}
                       initial={{ opacity: 0, y: 16 }}
                       whileInView={{ opacity: 1, y: 0 }}
-                      viewport={{ once: true, amount: 0.15 }}
+                      viewport={{ once: true, amount: 'some' }}
                       transition={{ duration: 0.5, delay: idx * 0.06, ease: EASE_LONDON }}
                       className={`group flex flex-col ${
                         idx < 2
@@ -573,7 +580,7 @@ export function LandingPage({ isSignedIn = false, signingIn, authError, onSignIn
                 <motion.div
                   initial={{ opacity: 0, y: 16 }}
                   whileInView={{ opacity: 1, y: 0 }}
-                  viewport={{ once: true, amount: 0.2 }}
+                  viewport={{ once: true, amount: 'some' }}
                   transition={{ duration: 0.6, ease: EASE_LONDON }}
                   className="lg:col-span-5 lg:sticky lg:top-24"
                 >
@@ -598,7 +605,7 @@ export function LandingPage({ isSignedIn = false, signingIn, authError, onSignIn
 
                   <div className="mt-8 border border-[#E2E5E9]">
                     <EditorialImage
-                      src={CRAFT_DETAIL_IMAGE}
+                      src={craftDetailImage}
                       alt="Layered cotton drafting cards and matte slate divider tabs resting beside a drafting pen on pale limestone"
                       className="w-full aspect-[4/3]"
                       fallbackLabel="Isolated per-task workspace architecture"
@@ -788,6 +795,5 @@ export function LandingPage({ isSignedIn = false, signingIn, authError, onSignIn
           </div>
         </footer>
       </div>
-    </MotionConfig>
   );
 }

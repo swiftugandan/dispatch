@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ACTOR_PORTRAITS } from '../lib/actors';
 import { ACTOR_ROSTER, type ActorId } from '../shared/types';
 
@@ -20,6 +20,10 @@ export function ActorAvatar({ actorId, size = 'md', active = false, className = 
   const [imgError, setImgError] = useState(false);
   const meta = ACTOR_ROSTER[actorId];
   const src = ACTOR_PORTRAITS[actorId];
+
+  useEffect(() => {
+    setImgError(false);
+  }, [src]);
 
   return (
     <div className={`relative inline-flex shrink-0 ${className}`}>
@@ -45,7 +49,7 @@ export function ActorAvatar({ actorId, size = 'md', active = false, className = 
           <img
             src={src}
             alt={`${meta.name}, ${meta.role}`}
-            referrerPolicy="no-referrer"
+            decoding="async"
             onError={() => setImgError(true)}
             className="w-full h-full object-cover object-top"
           />
