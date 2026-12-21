@@ -3,6 +3,10 @@ import type { WorkspaceViewMode } from '../components/WorkspaceToolbar';
 import type { StoredTask } from '../lib/store';
 import { COLUMN_ORDER, type ActorId, type PriorityLevel } from '@dispatch/contracts';
 
+export const WORKSPACE_PATH = '/workspace';
+
+const isWorkspacePath = () => window.location.pathname.replace(/\/+$/, '') === WORKSPACE_PATH;
+
 export function useWorkspaceUi(options: {
   isAuthenticated: boolean;
   tasks: StoredTask[];
@@ -11,7 +15,21 @@ export function useWorkspaceUi(options: {
 }) {
   const { isAuthenticated, tasks, tasksRef, onSetChiefDraft } = options;
 
-  const [showLanding, setShowLanding] = useState(true);
+  // The URL is the source of truth: "/" is the landing page and "/workspace" is the board,
+  // so a browser refresh stays on the page the user was viewing.
+  const [showLanding, setShowLandingState] = useState(() => !isWorkspacePath());
+  const setShowLanding = useCallback((next: boolean) => {
+    setShowLandingState(next);
+    const target = next ? '/' : WORKSPACE_PATH;
+    if (window.location.pathname !== target) {
+      window.history.pushState(null, '', target);
+    }
+  }, []);
+  useEffect(() => {
+    const onPopState = () => setShowLandingState(!isWorkspacePath());
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [filterActor, setFilterActor] = useState<ActorId | 'all'>('all');
   const [searchQuery, setSearchQuery] = useState('');

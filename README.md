@@ -54,7 +54,7 @@ docker compose exec ollama ollama pull qwen2.5-coder:14b
 OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 docker compose --profile ollama --profile observability up --build
 ```
 
-Open **http://localhost:3000** for Dispatch, **http://localhost:8233** for the Temporal Workflow UI, **http://localhost:9001** for the MinIO Console, and **http://localhost:3005** for Grafana LGTM when `--profile observability` is active.
+Open **http://localhost:3000** for the landing page (the board lives at **http://localhost:3000/workspace**), **http://localhost:8233** for the Temporal Workflow UI, **http://localhost:9001** for the MinIO Console, and **http://localhost:3005** for Grafana LGTM when `--profile observability` is active.
 
 ## Multi-Target OCI Builds & Process Roles
 

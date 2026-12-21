@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useState, type RefObject } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState, type RefObject } from 'react';
 import { LogOut, MessageSquare, PanelRightOpen, Plus, Settings } from 'lucide-react';
 import { ActorStage } from './components/ActorStage';
 import { ChiefDock } from './components/ChiefDock';
@@ -289,6 +289,14 @@ function WorkspaceShell() {
     );
   };
 
+  // Opening /workspace directly (for example after a refresh) while signed out: sign in
+  // automatically in local_owner mode, otherwise prompt.
+  const openWorkspaceOnLoad = !ui.showLanding && data.authReady && !data.user;
+  useEffect(() => {
+    if (openWorkspaceOnLoad) void handleOpenWorkspaceClick();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openWorkspaceOnLoad]);
+
   if (!data.authReady) {
     return (
       <div className="min-h-screen bg-[#F6F7F8] flex items-center justify-center">
@@ -312,7 +320,11 @@ function WorkspaceShell() {
           hasUsers={data.hasUsers}
           signingIn={data.signingIn}
           authError={data.authError}
-          onClose={() => setAuthModalOpen(false)}
+          onClose={() => {
+            setAuthModalOpen(false);
+            // Dismissing sign-in leaves the workspace route; go back to the landing page.
+            ui.setShowLanding(true);
+          }}
           onLogin={async (email, password) => {
             const ok = await data.loginLocal(email, password);
             if (ok) ui.setShowLanding(false);
