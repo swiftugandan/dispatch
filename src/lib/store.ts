@@ -7,6 +7,7 @@ import {
   limit,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -16,13 +17,21 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
+  ACTOR_ROSTER,
+  ALLOWED_MODELS,
   VALIDATION_LIMITS,
+  WORKER_IDS,
   type ActorId,
+  type AgentModelOverride,
+  type AgentOverrideDTO,
   type AssigneeId,
   type BoardTaskDTO,
   type ColumnId,
   type LogKind,
+  type ModelId,
   type PriorityLevel,
+  type WorkerActorId,
+  type WorkspaceSettingsDTO,
 } from '../shared/types';
 
 export interface StoredTask extends BoardTaskDTO {
@@ -59,6 +68,18 @@ export interface StoredProfile {
   updatedAt: Timestamp | null;
 }
 
+export interface StoredSettings extends WorkspaceSettingsDTO {
+  ownerId: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface StoredAgentOverride extends AgentOverrideDTO {
+  ownerId: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
 function makeId(prefix: string): string {
   const rand =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -76,29 +97,184 @@ export function sanitizeCode(raw: string): string {
   return cleaned || 'D-01';
 }
 
+function clampOrder(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.min(1_000_000, Math.max(-1_000_000, val));
+}
+
+function clampRevisionCount(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.min(100, Math.max(0, Math.round(val)));
+}
+
 export async function ensureUserProfile(
   userId: string,
   displayName: string,
 ): Promise<StoredProfile> {
   const profilePath = `users/${userId}/profile/info`;
   const ref = doc(db, 'users', userId, 'profile', 'info');
+  const safeName = clamp(displayName.trim() || 'Workspace Owner', VALIDATION_LIMITS.displayNameMax);
   try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      return snap.data() as StoredProfile;
-    }
-    const safeName = clamp(displayName.trim() || 'Workspace Owner', VALIDATION_LIMITS.displayNameMax);
-    await setDoc(ref, {
-      ownerId: userId,
-      displayName: safeName,
-      seeded: false,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists()) {
+        return snap.data() as StoredProfile;
+      }
+      tx.set(ref, {
+        ownerId: userId,
+        displayName: safeName,
+        seeded: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      return {
+        ownerId: userId,
+        displayName: safeName,
+        seeded: false,
+        createdAt: null,
+        updatedAt: null,
+      };
     });
-    const created = await getDoc(ref);
-    return created.data() as StoredProfile;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, profilePath);
+  }
+}
+
+export async function updateProfileDisplayName(
+  userId: string,
+  displayName: string,
+): Promise<void> {
+  const profilePath = `users/${userId}/profile/info`;
+  const safeName = clamp(displayName.trim() || 'Workspace Owner', VALIDATION_LIMITS.displayNameMax);
+  try {
+    await updateDoc(doc(db, 'users', userId, 'profile', 'info'), {
+      displayName: safeName,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, profilePath);
+  }
+}
+
+export async function saveWorkspaceSettings(
+  userId: string,
+  settings: WorkspaceSettingsDTO,
+): Promise<void> {
+  const settingsPath = `users/${userId}/settings/config`;
+  const ref = doc(db, 'users', userId, 'settings', 'config');
+  const clampedRevisions = Math.min(3, Math.max(0, Math.round(settings.maxAutoRevisions)));
+  const validPriority: PriorityLevel =
+    settings.defaultPriority === 'low' ||
+    settings.defaultPriority === 'medium' ||
+    settings.defaultPriority === 'high'
+      ? settings.defaultPriority
+      : 'medium';
+  const validDisabled = Array.from(
+    new Set(settings.disabledActors.filter((id): id is WorkerActorId => WORKER_IDS.includes(id))),
+  ).slice(0, 4);
+  const safeGuidance = clamp(settings.chiefCustomGuidance.trim(), VALIDATION_LIMITS.chiefCustomGuidanceMax);
+  const validChiefModel: ModelId = ALLOWED_MODELS.includes(settings.chiefModel)
+    ? settings.chiefModel
+    : 'gemini-helium';
+  const validWorkerModel: ModelId = ALLOWED_MODELS.includes(settings.workerModel)
+    ? settings.workerModel
+    : 'gemini-helium';
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists()) {
+        tx.update(ref, {
+          autoReportEnabled: Boolean(settings.autoReportEnabled),
+          autoDispatchEnabled: Boolean(settings.autoDispatchEnabled),
+          maxAutoRevisions: clampedRevisions,
+          defaultPriority: validPriority,
+          disabledActors: validDisabled,
+          chiefCustomGuidance: safeGuidance,
+          chiefModel: validChiefModel,
+          workerModel: validWorkerModel,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(ref, {
+          ownerId: userId,
+          autoReportEnabled: Boolean(settings.autoReportEnabled),
+          autoDispatchEnabled: Boolean(settings.autoDispatchEnabled),
+          maxAutoRevisions: clampedRevisions,
+          defaultPriority: validPriority,
+          disabledActors: validDisabled,
+          chiefCustomGuidance: safeGuidance,
+          chiefModel: validChiefModel,
+          workerModel: validWorkerModel,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, settingsPath);
+  }
+}
+
+export async function saveAgentOverride(
+  userId: string,
+  override: AgentOverrideDTO,
+): Promise<void> {
+  const actorId = override.actorId;
+  const path = `users/${userId}/agents/${actorId}`;
+  const ref = doc(db, 'users', userId, 'agents', actorId);
+  const safeRole = clamp(
+    override.role.trim() || ACTOR_ROSTER[actorId].role,
+    VALIDATION_LIMITS.agentRoleMax,
+  );
+  const safeSpecialty = clamp(override.specialty.trim(), VALIDATION_LIMITS.agentSpecialtyMax);
+  const safeInstructions = clamp(
+    override.instructions.trim(),
+    VALIDATION_LIMITS.agentInstructionsMax,
+  );
+  const safeModel: AgentModelOverride =
+    override.model === 'default' || ALLOWED_MODELS.includes(override.model)
+      ? override.model
+      : 'default';
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists()) {
+        tx.update(ref, {
+          role: safeRole,
+          specialty: safeSpecialty,
+          instructions: safeInstructions,
+          model: safeModel,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(ref, {
+          ownerId: userId,
+          actorId,
+          role: safeRole,
+          specialty: safeSpecialty,
+          instructions: safeInstructions,
+          model: safeModel,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteAgentOverride(
+  userId: string,
+  actorId: ActorId,
+): Promise<void> {
+  const path = `users/${userId}/agents/${actorId}`;
+  try {
+    await deleteDoc(doc(db, 'users', userId, 'agents', actorId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
@@ -136,7 +312,7 @@ export async function createTaskDoc(
       deliverable: '',
       chiefNotes: safeNotes,
       revisionCount: 0,
-      order: typeof input.order === 'number' ? input.order : Date.now() / 1000000,
+      order: clampOrder(typeof input.order === 'number' ? input.order : Date.now() / 1000000),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -167,8 +343,8 @@ export async function updateTaskAssignment(
       liveStatus: clamp(patch.liveStatus, VALIDATION_LIMITS.liveStatusMax),
       updatedAt: serverTimestamp(),
     };
-    if (typeof patch.revisionCount === 'number') payload.revisionCount = patch.revisionCount;
-    if (typeof patch.order === 'number') payload.order = patch.order;
+    if (typeof patch.revisionCount === 'number') payload.revisionCount = clampRevisionCount(patch.revisionCount);
+    if (typeof patch.order === 'number') payload.order = clampOrder(patch.order);
     await updateDoc(doc(db, 'users', userId, 'tasks', taskId), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -236,7 +412,7 @@ export async function moveTaskColumn(
     await updateDoc(doc(db, 'users', userId, 'tasks', taskId), {
       column,
       liveStatus: clamp(liveStatus, VALIDATION_LIMITS.liveStatusMax),
-      order,
+      order: clampOrder(order),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -247,6 +423,23 @@ export async function moveTaskColumn(
 export async function deleteTaskDoc(userId: string, taskId: string): Promise<void> {
   const path = `users/${userId}/tasks/${taskId}`;
   try {
+    // Cascade-delete task logs in bounded batches before deleting the task doc.
+    while (true) {
+      const logsQ = query(
+        collection(db, 'users', userId, 'tasks', taskId, 'logs'),
+        where('ownerId', '==', userId),
+        limit(100),
+      );
+      const logsSnap = await getDocs(logsQ);
+      if (logsSnap.empty) break;
+      const batch = writeBatch(db);
+      logsSnap.docs.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+      if (logsSnap.size < 100) break;
+    }
+    await deleteCheckpoint(userId, `worker_${taskId}`).catch((cpErr) => {
+      console.warn(`Could not delete checkpoint for task ${taskId}:`, cpErr);
+    });
     await deleteDoc(doc(db, 'users', userId, 'tasks', taskId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
@@ -283,17 +476,20 @@ export async function appendTaskLog(
 export async function loadTaskLogs(userId: string, taskId: string): Promise<StoredTaskLog[]> {
   const path = `users/${userId}/tasks/${taskId}/logs`;
   try {
+    // Query newest-first so recent activity is never hidden by the limit, then reverse chronologically.
     const q = query(
       collection(db, 'users', userId, 'tasks', taskId, 'logs'),
       where('ownerId', '==', userId),
-      orderBy('createdAt', 'asc'),
-      limit(60),
+      orderBy('createdAt', 'desc'),
+      limit(100),
     );
     const snap = await getDocs(q);
-    return snap.docs.map((d) => ({
-      id: d.id,
-      ...(d.data() as Omit<StoredTaskLog, 'id'>),
-    }));
+    return snap.docs
+      .map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<StoredTaskLog, 'id'>),
+      }))
+      .reverse();
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -331,15 +527,19 @@ export async function saveChiefMessage(
 export async function clearChiefConversation(userId: string): Promise<void> {
   const path = `users/${userId}/messages`;
   try {
-    const q = query(
-      collection(db, 'users', userId, 'messages'),
-      where('ownerId', '==', userId),
-      limit(100),
-    );
-    const snap = await getDocs(q);
-    const batch = writeBatch(db);
-    snap.docs.forEach((d) => batch.delete(d.ref));
-    await batch.commit();
+    while (true) {
+      const q = query(
+        collection(db, 'users', userId, 'messages'),
+        where('ownerId', '==', userId),
+        limit(100),
+      );
+      const snap = await getDocs(q);
+      if (snap.empty) break;
+      const batch = writeBatch(db);
+      snap.docs.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+      if (snap.size < 100) break;
+    }
     await deleteCheckpoint(userId, 'chief');
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
@@ -355,26 +555,46 @@ export async function saveChunkedCheckpoint(
 ): Promise<void> {
   const safeKey = sessionKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
   const metaPath = `users/${userId}/checkpoints/${safeKey}`;
+  const metaRef = doc(db, 'users', userId, 'checkpoints', safeKey);
   const chunkSize = VALIDATION_LIMITS.checkpointChunkMaxChars;
+  const maxChunks = VALIDATION_LIMITS.checkpointMaxChunks;
+  if (byteLength <= 0 || byteLength > VALIDATION_LIMITS.checkpointMaxBytes) {
+    console.warn(`Checkpoint ${safeKey} exceeds max byte limit (${byteLength}); skipping save.`);
+    return;
+  }
   const chunks: string[] = [];
   for (let i = 0; i < base64.length; i += chunkSize) {
     chunks.push(base64.slice(i, i + chunkSize));
   }
-  if (chunks.length > 20) {
+  if (chunks.length > maxChunks) {
     console.warn(`Checkpoint ${safeKey} exceeds max chunk count (${chunks.length}); skipping save.`);
     return;
   }
 
+  const version = makeId('cp');
   try {
-    // Write parent metadata first so security rules exists() check passes for child chunks
-    await setDoc(doc(db, 'users', userId, 'checkpoints', safeKey), {
-      ownerId: userId,
-      sessionKey: safeKey,
-      totalChunks: chunks.length,
-      byteLength,
-      model: clamp(model, 100),
-      updatedAt: serverTimestamp(),
-    });
+    const existingMeta = await getDoc(metaRef);
+    const existingChunksSnap = await getDocs(
+      query(
+        collection(db, 'users', userId, 'checkpoints', safeKey, 'chunks'),
+        where('ownerId', '==', userId),
+        limit(maxChunks + 6),
+      ),
+    ).catch(() => null);
+
+    // Ensure parent meta doc exists so security rules exists() check passes when creating child chunks.
+    // Keep prior totalChunks/version intact until child chunks commit cleanly.
+    if (!existingMeta.exists()) {
+      await setDoc(metaRef, {
+        ownerId: userId,
+        sessionKey: safeKey,
+        totalChunks: 0,
+        byteLength: 0,
+        model: clamp(model, 100),
+        version,
+        updatedAt: serverTimestamp(),
+      });
+    }
 
     const batch = writeBatch(db);
     chunks.forEach((data, index) => {
@@ -383,10 +603,28 @@ export async function saveChunkedCheckpoint(
         ownerId: userId,
         sessionKey: safeKey,
         index,
+        version,
         data,
       });
     });
+    if (existingChunksSnap) {
+      existingChunksSnap.docs.forEach((d) => {
+        const idx = Number(d.data()?.index ?? -1);
+        if (idx >= chunks.length) {
+          batch.delete(d.ref);
+        }
+      });
+    }
     await batch.commit();
+
+    // Publish the committed generation atomically in metadata.
+    await updateDoc(metaRef, {
+      totalChunks: chunks.length,
+      byteLength,
+      model: clamp(model, 100),
+      version,
+      updatedAt: serverTimestamp(),
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, metaPath);
   }
@@ -395,24 +633,48 @@ export async function saveChunkedCheckpoint(
 export async function loadChunkedCheckpoint(
   userId: string,
   sessionKey: string,
+  expectedModel?: string,
 ): Promise<string | null> {
   const safeKey = sessionKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
   const metaPath = `users/${userId}/checkpoints/${safeKey}`;
+  const maxChunks = VALIDATION_LIMITS.checkpointMaxChunks;
   try {
     const metaSnap = await getDoc(doc(db, 'users', userId, 'checkpoints', safeKey));
     if (!metaSnap.exists()) return null;
-    const totalChunks = Number(metaSnap.data()?.totalChunks ?? 0);
-    if (totalChunks <= 0) return null;
+    const metaData = metaSnap.data();
+    const totalChunks = Number(metaData?.totalChunks ?? 0);
+    if (totalChunks <= 0 || totalChunks > maxChunks) return null;
+    if (expectedModel && typeof metaData?.model === 'string' && metaData.model !== expectedModel) {
+      return null;
+    }
+    const metaVersion = typeof metaData?.version === 'string' ? metaData.version : null;
 
     const q = query(
       collection(db, 'users', userId, 'checkpoints', safeKey, 'chunks'),
       where('ownerId', '==', userId),
       orderBy('index', 'asc'),
-      limit(20),
+      limit(maxChunks),
     );
     const snap = await getDocs(q);
     if (snap.empty) return null;
-    return snap.docs.map((d) => String(d.data()?.data ?? '')).join('');
+    const validChunks = snap.docs
+      .map((d) => {
+        const raw = d.data();
+        return {
+          index: Number(raw?.index ?? -1),
+          version: typeof raw?.version === 'string' ? raw.version : null,
+          data: String(raw?.data ?? ''),
+        };
+      })
+      .filter((c) => c.index >= 0 && c.index < totalChunks && (!metaVersion || c.version === metaVersion))
+      .sort((a, b) => a.index - b.index);
+    if (validChunks.length !== totalChunks) {
+      console.warn(
+        `Checkpoint ${safeKey} incomplete or mismatched version (expected ${totalChunks}, got ${validChunks.length}); ignoring.`,
+      );
+      return null;
+    }
+    return validChunks.map((c) => c.data).join('');
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, metaPath);
   }
@@ -427,7 +689,7 @@ export async function deleteCheckpoint(userId: string, sessionKey: string): Prom
     const q = query(
       collection(db, 'users', userId, 'checkpoints', safeKey, 'chunks'),
       where('ownerId', '==', userId),
-      limit(20),
+      limit(VALIDATION_LIMITS.checkpointMaxChunks + 6),
     );
     const snap = await getDocs(q);
     const batch = writeBatch(db);
@@ -478,48 +740,57 @@ export async function seedSampleBoard(userId: string): Promise<void> {
   ];
 
   try {
-    const profileSnap = await getDoc(profileRef);
-    if (profileSnap.exists() && profileSnap.data()?.seeded === true) {
-      return;
-    }
-    const batch = writeBatch(db);
-    starterTasks.forEach((task, idx) => {
-      const id = makeId('task');
-      const taskRef = doc(db, 'users', userId, 'tasks', id);
-      batch.set(taskRef, {
-        ownerId: userId,
-        code: task.code,
-        title: task.title,
-        description: task.description,
-        column: 'backlog',
-        priority: task.priority,
-        assigneeId: 'none',
-        liveStatus: 'Waiting for Chief of Staff triage',
-        deliverable: '',
-        chiefNotes: '',
-        revisionCount: 0,
-        order: idx + 1,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+    await runTransaction(db, async (tx) => {
+      const profileSnap = await tx.get(profileRef);
+      if (profileSnap.exists() && profileSnap.data()?.seeded === true) {
+        return;
+      }
+      starterTasks.forEach((task, idx) => {
+        const id = makeId('task');
+        const taskRef = doc(db, 'users', userId, 'tasks', id);
+        tx.set(taskRef, {
+          ownerId: userId,
+          code: task.code,
+          title: task.title,
+          description: task.description,
+          column: 'backlog',
+          priority: task.priority,
+          assigneeId: 'none',
+          liveStatus: 'Waiting for Chief of Staff triage',
+          deliverable: '',
+          chiefNotes: '',
+          revisionCount: 0,
+          order: idx + 1,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
       });
-    });
 
-    const msgRef = doc(db, 'users', userId, 'messages', makeId('msg'));
-    batch.set(msgRef, {
-      ownerId: userId,
-      role: 'chief',
-      content:
-        'Four starter items are staged in Backlog. Tell me to triage the board and I will assign each card to Sora, Marcus, Devon, or Nadia — then watch them work live across the lanes.',
-      actions: [],
-      createdAt: serverTimestamp(),
-    });
+      const msgRef = doc(db, 'users', userId, 'messages', makeId('msg'));
+      tx.set(msgRef, {
+        ownerId: userId,
+        role: 'chief',
+        content:
+          'Four starter items are staged in Backlog. Tell me to triage the board and I will assign each card to Sora, Marcus, Devon, or Nadia — then watch them work live across the lanes.',
+        actions: [],
+        createdAt: serverTimestamp(),
+      });
 
-    batch.update(profileRef, {
-      seeded: true,
-      updatedAt: serverTimestamp(),
+      if (profileSnap.exists()) {
+        tx.update(profileRef, {
+          seeded: true,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(profileRef, {
+          ownerId: userId,
+          displayName: 'Workspace Owner',
+          seeded: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
     });
-
-    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${userId}/tasks`);
   }

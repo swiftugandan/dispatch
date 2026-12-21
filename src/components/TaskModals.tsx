@@ -9,48 +9,67 @@ import {
   MessageSquare,
   Pencil,
   RefreshCw,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
 import { ActorAvatar } from './ActorAvatar';
+import { ErrorBoundary } from './ErrorBoundary';
 import { MarkdownView } from './MarkdownView';
+import { Select, type SelectOption } from './Select';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import {
   ACTOR_ROSTER,
   COLUMN_LABELS,
+  COLUMN_ORDER,
   VALIDATION_LIMITS,
+  type ColumnId,
   type PriorityLevel,
   type WorkerActorId,
   type WorkspaceFileEntry,
   type WorkspaceListResponse,
 } from '../shared/types';
+import { countWords, formatBytes } from '../shared/format';
 import { loadTaskLogs, type StoredTask, type StoredTaskLog } from '../lib/store';
+
+const STAGE_OPTIONS: SelectOption<ColumnId>[] = COLUMN_ORDER.map((id) => ({
+  value: id,
+  label: COLUMN_LABELS[id],
+}));
 
 interface NewTaskModalProps {
   open: boolean;
+  defaultPriority?: PriorityLevel;
   onClose: () => void;
   onSubmit: (data: { title: string; description: string; priority: PriorityLevel }) => Promise<void>;
 }
 
-export function NewTaskModal({ open, onClose, onSubmit }: NewTaskModalProps) {
+export function NewTaskModal({
+  open,
+  defaultPriority = 'medium',
+  onClose,
+  onSubmit,
+}: NewTaskModalProps) {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [priority, setPriority] = useState<PriorityLevel>('medium');
+  const [priority, setPriority] = useState<PriorityLevel>(defaultPriority);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const trapRef = useFocusTrap(open);
 
   useEffect(() => {
     if (open) {
       setTitle('');
       setDescription('');
-      setPriority('medium');
+      setPriority(defaultPriority);
       setError(null);
     }
-  }, [open]);
+  }, [open, defaultPriority]);
 
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !e.defaultPrevented) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -79,7 +98,7 @@ export function NewTaskModal({ open, onClose, onSubmit }: NewTaskModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[#111318]/35 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-[#111318]/40 backdrop-blur-[1px] flex items-end sm:items-center justify-center p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="new-task-title"
@@ -87,22 +106,25 @@ export function NewTaskModal({ open, onClose, onSubmit }: NewTaskModalProps) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="bg-white border border-[#E2E5E9] rounded-xl w-full max-w-md shadow-lg">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-[#E2E5E9]">
-          <h2 id="new-task-title" className="text-[15px] font-semibold text-[#111318]">
+      <div ref={trapRef} className="bg-white border-t sm:border border-[#E2E5E9] rounded-t-2xl sm:rounded-xl w-full sm:max-w-md shadow-xl max-h-[92dvh] flex flex-col overflow-hidden">
+        <div className="sm:hidden pt-2.5 pb-1 flex justify-center shrink-0">
+          <span className="w-10 h-1 rounded-full bg-[#D1D5DB]" aria-hidden="true" />
+        </div>
+        <div className="flex items-center justify-between px-5 py-3.5 sm:py-4 border-b border-[#E2E5E9] shrink-0">
+          <h2 id="new-task-title" className="text-[15.5px] sm:text-[15px] font-semibold text-[#111318]">
             Add work to Backlog
           </h2>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close modal"
-            className="p-1.5 text-[#64748B] hover:text-[#111318] rounded-lg cursor-pointer"
+            className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 -mr-1.5 sm:mr-0 text-[#64748B] hover:text-[#111318] rounded-lg cursor-pointer"
           >
-            <X className="w-4 h-4" />
+            <X className="w-4.5 h-4.5 sm:w-4 sm:h-4" />
           </button>
         </div>
 
-        <form onSubmit={handleSave} className="p-5 space-y-4">
+        <form onSubmit={handleSave} className="px-5 pt-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:p-5 space-y-4 overflow-y-auto">
           <div>
             <label
               htmlFor="task-title-input"
@@ -117,7 +139,7 @@ export function NewTaskModal({ open, onClose, onSubmit }: NewTaskModalProps) {
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="e.g., Compare pricing tiers for launch"
-              className="w-full px-3 py-2 text-[13.5px] bg-white border border-[#D5DAE0] rounded-lg focus:outline-none focus:border-[#1D4ED8] focus:ring-2 focus:ring-[#1D4ED8]/15"
+              className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 text-[16px] sm:text-[13.5px] bg-white border border-[#D5DAE0] rounded-lg focus:outline-none focus:border-[#1D4ED8] focus:ring-2 focus:ring-[#1D4ED8]/15"
             />
           </div>
 
@@ -135,7 +157,7 @@ export function NewTaskModal({ open, onClose, onSubmit }: NewTaskModalProps) {
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="Give Elena enough context so she can assign the right specialist."
-              className="w-full px-3 py-2 text-[13.5px] bg-white border border-[#D5DAE0] rounded-lg focus:outline-none focus:border-[#1D4ED8] focus:ring-2 focus:ring-[#1D4ED8]/15 resize-none leading-relaxed"
+              className="w-full px-3 py-2 text-[16px] sm:text-[13.5px] bg-white border border-[#D5DAE0] rounded-lg focus:outline-none focus:border-[#1D4ED8] focus:ring-2 focus:ring-[#1D4ED8]/15 resize-none leading-relaxed"
             />
           </div>
 
@@ -149,7 +171,7 @@ export function NewTaskModal({ open, onClose, onSubmit }: NewTaskModalProps) {
                   key={level}
                   type="button"
                   onClick={() => setPriority(level)}
-                  className={`flex-1 py-1.5 text-[12.5px] font-medium rounded-md capitalize transition-colors cursor-pointer ${
+                  className={`flex-1 min-h-[40px] sm:min-h-0 py-1.5 text-[13px] sm:text-[12.5px] font-medium rounded-md capitalize transition-colors cursor-pointer ${
                     priority === level
                       ? 'bg-white text-[#111318] shadow-xs'
                       : 'text-[#64748B] hover:text-[#111318]'
@@ -167,14 +189,14 @@ export function NewTaskModal({ open, onClose, onSubmit }: NewTaskModalProps) {
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 text-[13px] font-medium text-[#475569] hover:text-[#111318] rounded-lg cursor-pointer"
+              className="min-h-[44px] sm:min-h-0 px-4 py-2 text-[13.5px] sm:text-[13px] font-medium text-[#475569] hover:text-[#111318] rounded-lg cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={saving}
-              className="px-4 py-2 text-[13px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg transition-colors disabled:opacity-50 cursor-pointer"
+              className="min-h-[44px] sm:min-h-0 px-5 sm:px-4 py-2 text-[13.5px] sm:text-[13px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-lg transition-colors disabled:opacity-50 cursor-pointer"
             >
               {saving ? 'Adding…' : 'Add to Backlog'}
             </button>
@@ -201,6 +223,8 @@ interface TaskInspectorDrawerProps {
   onSelectNext: () => void;
   onClose: () => void;
   onAskElena: (prompt: string) => void;
+  onMoveTask: (taskId: string, targetColumn: ColumnId) => Promise<void>;
+  onStopWorker?: (taskId: string) => void;
   onUpdateDetails: (
     taskId: string,
     updates: { title: string; description: string; priority: PriorityLevel },
@@ -208,21 +232,9 @@ interface TaskInspectorDrawerProps {
   onDelete: (taskId: string) => Promise<void>;
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
 function formatLogTime(ts: StoredTaskLog['createdAt']): string {
   if (!ts || typeof ts.toDate !== 'function') return '';
   return ts.toDate().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
-}
-
-function countWords(text: string): number {
-  const trimmed = text.trim();
-  if (!trimmed) return 0;
-  return trimmed.split(/\s+/).length;
 }
 
 export function TaskInspectorDrawer({
@@ -239,14 +251,18 @@ export function TaskInspectorDrawer({
   onSelectNext,
   onClose,
   onAskElena,
+  onMoveTask,
+  onStopWorker,
   onUpdateDetails,
   onDelete,
 }: TaskInspectorDrawerProps) {
   const [activeTab, setActiveTab] = useState<InspectorTab>('overview');
+  const trapRef = useFocusTrap(Boolean(task));
   const [logs, setLogs] = useState<StoredTaskLog[]>([]);
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [expandedLogIds, setExpandedLogIds] = useState<Record<string, boolean>>({});
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   // Inline edit state
   const [editing, setEditing] = useState(false);
@@ -284,7 +300,10 @@ export function TaskInspectorDrawer({
     setExpandedLogIds({});
     setSelectedFilePath(null);
     setFilePreview(null);
+    setWsFiles([]);
+    setWsTotalBytes(0);
     setFilesError(null);
+    setDeleting(false);
     if (task) {
       setEditTitle(task.title);
       setEditDescription(task.description);
@@ -292,13 +311,14 @@ export function TaskInspectorDrawer({
     }
   }, [task?.id]);
 
-  // Fetch isolated workspace file listing for this task
+  // Fetch isolated workspace file listing only when Files tab is open or task changes initially
   useEffect(() => {
     if (!task) {
       setWsFiles([]);
       setWsTotalBytes(0);
       return;
     }
+    if (activeTab !== 'files' && filesRefreshTick === 0) return;
     let cancelled = false;
     setLoadingFiles(true);
     setFilesError(null);
@@ -329,7 +349,7 @@ export function TaskInspectorDrawer({
     return () => {
       cancelled = true;
     };
-  }, [task?.id, logRefreshKey, filesRefreshTick, getIdToken]);
+  }, [task?.id, activeTab, activeTab === 'files' ? logRefreshKey : 0, filesRefreshTick, getIdToken]);
 
   const handleSelectWorkspaceFile = async (relPath: string) => {
     if (!task) return;
@@ -370,7 +390,11 @@ export function TaskInspectorDrawer({
         `/api/workspace/${encodeURIComponent(task.id)}/download?path=${encodeURIComponent(relPath)}`,
         { headers: { Authorization: `Bearer ${token}` } },
       );
-      if (!resp.ok) return;
+      if (!resp.ok) {
+        const data = (await resp.json().catch(() => ({}))) as { error?: string };
+        setFilesError(data.error || `Could not download ${relPath} (${resp.status}).`);
+        return;
+      }
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -399,11 +423,27 @@ export function TaskInspectorDrawer({
   useEffect(() => {
     if (!task) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        onClose();
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.isContentEditable;
+      if (isTyping || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === 'ArrowLeft' && hasPrev) {
+        e.preventDefault();
+        onSelectPrev();
+      } else if (e.key === 'ArrowRight' && hasNext) {
+        e.preventDefault();
+        onSelectNext();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [task, onClose]);
+  }, [task, onClose, hasPrev, hasNext, onSelectPrev, onSelectNext]);
 
   useEffect(() => {
     if (!task) {
@@ -499,7 +539,7 @@ export function TaskInspectorDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-40 bg-[#111318]/25 flex justify-end"
+      className="fixed inset-0 z-40 bg-[#111318]/35 backdrop-blur-[1px] flex items-end sm:items-stretch sm:justify-end"
       role="dialog"
       aria-modal="true"
       aria-label={`Task ${task.code} details`}
@@ -507,12 +547,16 @@ export function TaskInspectorDrawer({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-2xl bg-white h-full border-l border-[#E2E5E9] flex flex-col shadow-xl">
+      <div ref={trapRef} className="w-full sm:max-w-2xl bg-white h-[94dvh] sm:h-full rounded-t-2xl sm:rounded-none border-t sm:border-t-0 sm:border-l border-[#E2E5E9] flex flex-col shadow-2xl overflow-hidden">
+        {/* Mobile grab handle */}
+        <div className="sm:hidden pt-2.5 pb-0.5 flex justify-center shrink-0">
+          <span className="w-10 h-1 rounded-full bg-[#D1D5DB]" aria-hidden="true" />
+        </div>
         {/* Header */}
-        <div className="px-5 pt-4 pb-3 border-b border-[#E2E5E9] shrink-0">
-          <div className="flex items-start justify-between gap-4">
+        <div className="px-4 sm:px-5 pt-3 sm:pt-4 pb-3 border-b border-[#E2E5E9] shrink-0">
+          <div className="flex items-start justify-between gap-3 sm:gap-4">
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 text-[12px] text-[#64748B] tabular-nums">
+              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[12px] text-[#64748B] tabular-nums">
                 <span className="font-mono font-medium text-[#334155]">{task.code}</span>
                 <span aria-hidden="true">·</span>
                 <span>{COLUMN_LABELS[task.column]}</span>
@@ -525,19 +569,19 @@ export function TaskInspectorDrawer({
                   </>
                 )}
               </div>
-              <h2 className="mt-1 text-[17px] font-semibold text-[#111318] leading-snug">
+              <h2 className="mt-1 text-[16.5px] sm:text-[17px] font-semibold text-[#111318] leading-snug">
                 {task.title}
               </h2>
             </div>
 
-            <div className="flex items-center gap-1 shrink-0">
+            <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
               <button
                 type="button"
                 disabled={!hasPrev}
                 onClick={onSelectPrev}
                 aria-label="Previous card"
                 title="Previous card"
-                className="p-1.5 text-[#64748B] hover:text-[#111318] hover:bg-[#F3F4F6] rounded-lg disabled:opacity-35 cursor-pointer"
+                className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 text-[#64748B] hover:text-[#111318] hover:bg-[#F3F4F6] rounded-lg disabled:opacity-35 cursor-pointer"
               >
                 <ChevronUp className="w-4 h-4" />
               </button>
@@ -547,7 +591,7 @@ export function TaskInspectorDrawer({
                 onClick={onSelectNext}
                 aria-label="Next card"
                 title="Next card"
-                className="p-1.5 text-[#64748B] hover:text-[#111318] hover:bg-[#F3F4F6] rounded-lg disabled:opacity-35 cursor-pointer"
+                className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 text-[#64748B] hover:text-[#111318] hover:bg-[#F3F4F6] rounded-lg disabled:opacity-35 cursor-pointer"
               >
                 <ChevronDown className="w-4 h-4" />
               </button>
@@ -555,15 +599,19 @@ export function TaskInspectorDrawer({
                 type="button"
                 onClick={onClose}
                 aria-label="Close inspector"
-                className="p-1.5 ml-1 text-[#64748B] hover:text-[#111318] hover:bg-[#F3F4F6] rounded-lg cursor-pointer"
+                className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 ml-0.5 sm:ml-1 text-[#64748B] hover:text-[#111318] hover:bg-[#F3F4F6] rounded-lg cursor-pointer"
               >
-                <X className="w-4 h-4" />
+                <X className="w-4.5 h-4.5 sm:w-4 sm:h-4" />
               </button>
             </div>
           </div>
 
           {/* Underline tabs */}
-          <div className="flex items-center gap-5 mt-3 -mb-3 overflow-x-auto kanban-scroll">
+          <div
+            role="tablist"
+            aria-label="Task details"
+            className="flex items-center gap-5 mt-3 -mb-3 overflow-x-auto no-scrollbar kanban-scroll"
+          >
             {(
               [
                 { id: 'overview', label: 'Overview' },
@@ -583,8 +631,10 @@ export function TaskInspectorDrawer({
                 <button
                   key={tab.id}
                   type="button"
+                  role="tab"
+                  aria-selected={active}
                   onClick={() => setActiveTab(tab.id)}
-                  className={`pb-2.5 text-[13px] font-medium border-b-2 transition-colors whitespace-nowrap tabular-nums cursor-pointer ${
+                  className={`min-h-[40px] sm:min-h-0 pb-2.5 text-[13px] font-medium border-b-2 transition-colors whitespace-nowrap tabular-nums cursor-pointer ${
                     active
                       ? 'border-[#1D4ED8] text-[#111318]'
                       : 'border-transparent text-[#64748B] hover:text-[#111318]'
@@ -598,11 +648,11 @@ export function TaskInspectorDrawer({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto px-5 py-5 kanban-scroll">
+        <div className="flex-1 overflow-y-auto px-4 sm:px-5 py-5 kanban-scroll">
           {activeTab === 'overview' && (
             <div className="space-y-6">
               {/* Assignee & Elena-routed action */}
-              <div className="flex items-center justify-between gap-3 pb-4 border-b border-[#F1F5F9]">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[#F1F5F9]">
                 <div className="flex items-center gap-3 min-w-0">
                   {assigneeMeta ? (
                     <>
@@ -632,11 +682,32 @@ export function TaskInspectorDrawer({
                     onAskElena(suggestedChiefPrompt);
                     onClose();
                   }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12.5px] font-medium text-[#1D4ED8] bg-[#EFF6FF] hover:bg-[#DBEAFE] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[42px] sm:min-h-0 px-3.5 sm:px-3 py-1.5 text-[13px] sm:text-[12.5px] font-medium text-[#1D4ED8] bg-[#EFF6FF] hover:bg-[#DBEAFE] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <MessageSquare className="w-3.5 h-3.5" />
                   {actionLabel}
                 </button>
+              </div>
+
+              {/* Touch-friendly Stage switcher (mobile & tablet move control) */}
+              <div className="flex items-center justify-between gap-4 pb-4 border-b border-[#F1F5F9]">
+                <div>
+                  <label htmlFor="inspector-stage-select" className="text-[12.5px] font-semibold text-[#334155]">
+                    Stage
+                  </label>
+                  <p className="text-[12px] text-[#64748B]">Move this card across board lanes</p>
+                </div>
+                <Select
+                  id="inspector-stage-select"
+                  value={task.column}
+                  options={STAGE_OPTIONS}
+                  onChange={(nextCol) => {
+                    if (nextCol !== task.column) {
+                      void onMoveTask(task.id, nextCol);
+                    }
+                  }}
+                  className="w-[164px] shrink-0"
+                />
               </div>
 
               {/* Brief (inline editable) */}
@@ -677,7 +748,7 @@ export function TaskInspectorDrawer({
                         maxLength={VALIDATION_LIMITS.titleMax}
                         value={editTitle}
                         onChange={(e) => setEditTitle(e.target.value)}
-                        className="w-full px-3 py-1.5 text-[13.5px] bg-white border border-[#D5DAE0] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                        className="w-full min-h-[42px] sm:min-h-0 px-3 py-1.5 text-[16px] sm:text-[13.5px] bg-white border border-[#D5DAE0] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
                       />
                     </div>
                     <div>
@@ -693,7 +764,7 @@ export function TaskInspectorDrawer({
                         maxLength={VALIDATION_LIMITS.descriptionMax}
                         value={editDescription}
                         onChange={(e) => setEditDescription(e.target.value)}
-                        className="w-full px-3 py-1.5 text-[13px] bg-white border border-[#D5DAE0] rounded-lg focus:outline-none focus:border-[#1D4ED8] resize-y leading-relaxed"
+                        className="w-full px-3 py-1.5 text-[16px] sm:text-[13px] bg-white border border-[#D5DAE0] rounded-lg focus:outline-none focus:border-[#1D4ED8] resize-y leading-relaxed"
                       />
                     </div>
                     <div>
@@ -762,20 +833,48 @@ export function TaskInspectorDrawer({
                     <h3 className="text-[12.5px] font-semibold text-[#1D4ED8]">
                       Live output from {actorRunning?.name ?? 'agent'}
                     </h3>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onAskElena(`Please steer ${task.code} (${task.title}): `);
-                        onClose();
-                      }}
-                      className="text-[11.5px] font-medium text-[#1D4ED8] hover:underline cursor-pointer"
-                    >
-                      Steer via Elena
-                    </button>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAskElena(`Please steer ${task.code} (${task.title}): `);
+                          onClose();
+                        }}
+                        className="text-[11.5px] font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+                      >
+                        Steer via Elena
+                      </button>
+                      {onStopWorker && (
+                        <button
+                          type="button"
+                          onClick={() => onStopWorker(task.id)}
+                          className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[#B91C1C] hover:underline cursor-pointer"
+                        >
+                          <Square className="w-2.5 h-2.5 fill-current" />
+                          Stop run
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <p className="text-[12.5px] text-[#2B303A] leading-relaxed whitespace-pre-wrap font-mono">
                     {liveStreamText || 'Starting libfx engine turn…'}
                   </p>
+                </div>
+              )}
+
+              {/* Recovery banner for stale in_progress cards with no active stream */}
+              {!isRunning && task.column === 'in_progress' && (
+                <div className="bg-[#FFFBEB] border border-[#FDE68A] rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+                  <p className="text-[12.5px] text-[#92400E] leading-snug">
+                    No active execution stream is connected for this card. Reset it to Assigned to re-dispatch cleanly.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void onMoveTask(task.id, 'assigned')}
+                    className="px-3 py-1.5 text-[12px] font-medium text-[#92400E] bg-white border border-[#FCD34D] hover:bg-[#FEF3C7] rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    Move to Assigned
+                  </button>
                 </div>
               )}
 
@@ -793,7 +892,7 @@ export function TaskInspectorDrawer({
                     </span>
                   </div>
                   <p className="mt-1 text-[12.5px] text-[#64748B] line-clamp-2">
-                    {task.deliverable.slice(0, 200)}
+                    {task.deliverable.replace(/[#*_`>\[\]]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)}
                   </p>
                 </button>
               )}
@@ -837,7 +936,9 @@ export function TaskInspectorDrawer({
                     </div>
                   </div>
                   <div className="bg-[#F9FAFB] border border-[#E2E5E9] rounded-xl p-5">
-                    <MarkdownView content={task.deliverable} />
+                    <ErrorBoundary>
+                      <MarkdownView content={task.deliverable} />
+                    </ErrorBoundary>
                   </div>
                 </>
               ) : (
@@ -1042,7 +1143,7 @@ export function TaskInspectorDrawer({
                               </span>
                               <span className="text-[#475569] truncate">{entry.title}</span>
                             </div>
-                            <span className="text-[11px] text-[#94A3B8] tabular-nums shrink-0">
+                            <span className="text-[11px] text-[#64748B] tabular-nums shrink-0">
                               {formatLogTime(entry.createdAt)}
                             </span>
                           </div>
@@ -1082,12 +1183,12 @@ export function TaskInspectorDrawer({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3 border-t border-[#E2E5E9] bg-[#FAFAFB] flex items-center justify-between gap-3 shrink-0">
+        <div className="px-4 sm:px-5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-[#E2E5E9] bg-[#FAFAFB] flex items-center justify-between gap-3 shrink-0">
           {!confirmDelete ? (
             <button
               type="button"
               onClick={() => setConfirmDelete(true)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[12.5px] text-[#64748B] hover:text-[#B91C1C] rounded-lg transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-0 px-2.5 py-1.5 text-[12.5px] text-[#64748B] hover:text-[#B91C1C] rounded-lg transition-colors cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
               Delete card
@@ -1096,25 +1197,32 @@ export function TaskInspectorDrawer({
             <div className="flex items-center gap-2 text-[12.5px]">
               <button
                 type="button"
+                disabled={deleting}
                 onClick={async () => {
-                  await onDelete(task.id);
-                  onClose();
+                  setDeleting(true);
+                  try {
+                    await onDelete(task.id);
+                    onClose();
+                  } catch {
+                    setDeleting(false);
+                  }
                 }}
-                className="px-2.5 py-1 font-medium text-white bg-[#B91C1C] hover:bg-[#991B1B] rounded-md cursor-pointer"
+                className="min-h-[40px] sm:min-h-0 px-3 py-1 font-medium text-white bg-[#B91C1C] hover:bg-[#991B1B] rounded-md cursor-pointer disabled:opacity-50"
               >
-                Confirm delete
+                {deleting ? 'Deleting…' : 'Confirm delete'}
               </button>
               <button
                 type="button"
+                disabled={deleting}
                 onClick={() => setConfirmDelete(false)}
-                className="px-2 py-1 text-[#64748B] hover:text-[#111318] cursor-pointer"
+                className="min-h-[40px] sm:min-h-0 px-2.5 py-1 text-[#64748B] hover:text-[#111318] cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
             </div>
           )}
 
-          <p className="text-[11.5px] text-[#64748B] whitespace-nowrap">
+          <p className="hidden sm:block text-[11.5px] text-[#64748B] whitespace-nowrap">
             Direct changes go through Elena
           </p>
         </div>

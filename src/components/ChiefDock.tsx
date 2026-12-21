@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
-import { ArrowDownLeft, ArrowUp, Check, Copy, PanelRightClose, RotateCcw, Square, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDownLeft, ArrowUp, Check, Copy, PanelRightClose, RefreshCw, RotateCcw, Square, X } from 'lucide-react';
 import { ActorAvatar } from './ActorAvatar';
 import { MarkdownView } from './MarkdownView';
+import { extractTaskRef, formatRelativeTime } from '../shared/format';
 import type { StoredMessage, StoredTask } from '../lib/store';
 
 interface ChiefDockProps {
@@ -13,8 +14,11 @@ interface ChiefDockProps {
   busy: boolean;
   errorText: string | null;
   draftPrompt: string;
+  chiefModelLabel?: string;
+  chiefRoleLabel?: string;
   onDraftChange: (value: string) => void;
   onSend: (text: string) => void;
+  onRetryLast?: () => void;
   onStopStreaming: () => void;
   onResetThread: () => void;
   onOpenTaskByRef: (refText: string) => void;
@@ -23,18 +27,13 @@ interface ChiefDockProps {
   inputRef?: React.RefObject<HTMLTextAreaElement | null>;
 }
 
-const QUICK_PROMPTS = [
-  'Triage the backlog and assign the team.',
-  'What is everyone working on right now?',
-  'Review any cards waiting in In Review.',
-];
-
-function extractTaskRef(action: string): string | null {
+function extractActionTaskRef(action: string): string | null {
   const codeMatch = action.match(/\b(D-\d+)\b/i);
   if (codeMatch) return codeMatch[1].toUpperCase();
   const idMatch = action.match(/\b(task_[a-zA-Z0-9_]+)\b/);
   if (idMatch) return idMatch[1];
-  return null;
+  const ref = extractTaskRef(action);
+  return ref && /^D-\d+$/i.test(ref) ? ref.toUpperCase() : null;
 }
 
 export function ChiefDock({
@@ -46,8 +45,11 @@ export function ChiefDock({
   busy,
   errorText,
   draftPrompt,
+  chiefModelLabel,
+  chiefRoleLabel = 'Chief of Staff',
   onDraftChange,
   onSend,
+  onRetryLast,
   onStopStreaming,
   onResetThread,
   onOpenTaskByRef,
@@ -56,12 +58,20 @@ export function ChiefDock({
   inputRef,
 }: ChiefDockProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
   const [confirmReset, setConfirmReset] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = distFromBottom < 80;
+  };
+
   useEffect(() => {
     const el = scrollRef.current;
-    if (el) {
+    if (el && stickToBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
   }, [messages.length, streamingText, activeTools.length]);
@@ -86,6 +96,26 @@ export function ChiefDock({
   const reviewCount = tasks.filter((t) => t.column === 'in_review').length;
   const doneCount = tasks.filter((t) => t.column === 'done').length;
 
+  const quickPrompts = useMemo(() => {
+    const prompts: string[] = [];
+    if (backlogCount > 0) {
+      prompts.push('Triage the backlog and assign the team.');
+    }
+    if (reviewCount > 0) {
+      prompts.push(`Review the ${reviewCount} ${reviewCount === 1 ? 'card' : 'cards'} waiting in In Review.`);
+    }
+    if (activeWorkerCount > 0) {
+      prompts.push('What is everyone working on right now?');
+    }
+    if (doneCount > 0 && prompts.length < 3) {
+      prompts.push('Summarize what the team has finished so far.');
+    }
+    if (prompts.length < 2) {
+      prompts.push('Plan a quick next step for the board.');
+    }
+    return prompts.slice(0, 3);
+  }, [backlogCount, reviewCount, activeWorkerCount, doneCount]);
+
   return (
     <aside
       aria-label="Chief of Staff channel"
@@ -100,12 +130,14 @@ export function ChiefDock({
               Elena
             </h2>
             <p className="text-[11.5px] text-[#64748B] leading-tight truncate">
-              {busy ? 'Coordinating team…' : 'Chief of Staff · Direct channel'}
+              {busy
+                ? 'Coordinating team…'
+                : `${chiefRoleLabel}${chiefModelLabel ? ` · ${chiefModelLabel}` : ' · Direct channel'}`}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
           {messages.length > 0 && !confirmReset && (
             <button
               type="button"
@@ -113,7 +145,7 @@ export function ChiefDock({
               onClick={() => setConfirmReset(true)}
               title="Reset conversation and checkpoint"
               aria-label="Reset conversation"
-              className="p-2 text-[#64748B] hover:text-[#111318] hover:bg-[#F3F4F6] rounded-lg transition-colors disabled:opacity-40 cursor-pointer"
+              className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 text-[#64748B] hover:text-[#111318] hover:bg-[#F3F4F6] rounded-lg transition-colors disabled:opacity-40 cursor-pointer"
             >
               <RotateCcw className="w-4 h-4" />
             </button>
@@ -126,14 +158,14 @@ export function ChiefDock({
                   setConfirmReset(false);
                   onResetThread();
                 }}
-                className="px-2 py-1 font-medium text-[#B91C1C] hover:bg-[#FEF2F2] rounded cursor-pointer"
+                className="min-h-[36px] px-2.5 py-1 font-medium text-[#B91C1C] hover:bg-[#FEF2F2] rounded cursor-pointer"
               >
                 Reset
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmReset(false)}
-                className="px-2 py-1 text-[#64748B] hover:text-[#111318] rounded cursor-pointer"
+                className="min-h-[36px] px-2.5 py-1 text-[#64748B] hover:text-[#111318] rounded cursor-pointer"
               >
                 Cancel
               </button>
@@ -155,9 +187,9 @@ export function ChiefDock({
               type="button"
               onClick={onCloseMobile}
               aria-label="Close Chief of Staff panel"
-              className="lg:hidden p-2 text-[#64748B] hover:text-[#111318] rounded-lg cursor-pointer"
+              className="lg:hidden min-w-[40px] min-h-[40px] flex items-center justify-center p-2 -mr-1 text-[#64748B] hover:text-[#111318] hover:bg-[#F3F4F6] rounded-lg cursor-pointer"
             >
-              <X className="w-4 h-4" />
+              <X className="w-4.5 h-4.5" />
             </button>
           )}
         </div>
@@ -166,6 +198,7 @@ export function ChiefDock({
       {/* Messages */}
       <div
         ref={scrollRef}
+        onScroll={handleScroll}
         className="flex-1 overflow-y-auto px-4 py-4 space-y-4 kanban-scroll"
       >
         {messages.length === 0 && !busy && (
@@ -226,7 +259,7 @@ export function ChiefDock({
 
             <div className="space-y-1.5">
               <p className="text-[11.5px] font-medium text-[#64748B] px-1">Quick instructions</p>
-              {QUICK_PROMPTS.map((prompt) => (
+              {quickPrompts.map((prompt) => (
                 <button
                   key={prompt}
                   type="button"
@@ -262,7 +295,7 @@ export function ChiefDock({
               {handoffReceipts.length > 0 && (
                 <div className="mb-1 px-1 space-y-0.5 max-w-[92%]">
                   {handoffReceipts.map((receipt, idx) => {
-                    const refToken = extractTaskRef(receipt);
+                    const refToken = extractActionTaskRef(receipt);
                     const isFailed = receipt.startsWith('Interrupted · ');
                     const cls = `inline-flex items-center gap-1 text-[11.5px] font-medium leading-snug ${
                       isFailed ? 'text-[#B45309]' : 'text-[#0F766E]'
@@ -305,11 +338,17 @@ export function ChiefDock({
                 )}
               </div>
 
+              {msg.role === 'human' && msg.createdAt && (
+                <span className="mt-1 px-1 text-[10.5px] text-[#64748B] tabular-nums">
+                  {formatRelativeTime(msg.createdAt.toMillis())}
+                </span>
+              )}
+
               {msg.role === 'chief' && (
                 <div className="mt-1 px-1 flex items-start justify-between gap-2 w-full max-w-[92%]">
                   <div className="space-y-0.5 min-w-0 flex-1">
                     {toolActions.map((action, idx) => {
-                      const refToken = extractTaskRef(action);
+                      const refToken = extractActionTaskRef(action);
                       if (refToken) {
                         return (
                           <button
@@ -329,13 +368,18 @@ export function ChiefDock({
                         </p>
                       );
                     })}
+                    {msg.createdAt && (
+                      <span className="block text-[10.5px] text-[#64748B] tabular-nums">
+                        {formatRelativeTime(msg.createdAt.toMillis())}
+                      </span>
+                    )}
                   </div>
                   <button
                     type="button"
                     onClick={() => void handleCopy(msg.id, msg.content)}
                     title="Copy response"
                     aria-label="Copy response"
-                    className="p-1 text-[#94A3B8] hover:text-[#334155] rounded opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity shrink-0 cursor-pointer"
+                    className="p-1.5 sm:p-1 text-[#64748B] hover:text-[#111318] rounded opacity-75 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity shrink-0 cursor-pointer"
                   >
                     {copiedId === msg.id ? (
                       <Check className="w-3.5 h-3.5 text-[#15803D]" />
@@ -351,7 +395,7 @@ export function ChiefDock({
 
         {/* Live streaming turn from Elena */}
         {busy && (
-          <div className="flex flex-col items-start">
+          <div className="flex flex-col items-start" aria-live="polite">
             {activeTools.length > 0 && (
               <div className="mb-2 px-1 space-y-0.5">
                 {activeTools.map((label, idx) => (
@@ -372,22 +416,32 @@ export function ChiefDock({
         )}
 
         {errorText && (
-          <div className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-3.5 py-2.5 text-[12.5px] text-[#991B1B] leading-relaxed">
-            {errorText}
+          <div className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-3.5 py-2.5 text-[12.5px] text-[#991B1B] leading-relaxed flex items-start justify-between gap-2">
+            <span className="min-w-0 flex-1 break-words">{errorText}</span>
+            {onRetryLast && !busy && (
+              <button
+                type="button"
+                onClick={onRetryLast}
+                className="inline-flex items-center gap-1 px-2 py-1 text-[11.5px] font-medium bg-white text-[#991B1B] border border-[#FECACA] hover:bg-[#FEE2E2] rounded-md shrink-0 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Retry
+              </button>
+            )}
           </div>
         )}
       </div>
 
       {/* Composer */}
-      <div className="p-3.5 border-t border-[#E2E5E9] bg-[#FAFAFB] shrink-0">
+      <div className="px-3.5 pt-3 pb-[max(0.875rem,env(safe-area-inset-bottom))] border-t border-[#E2E5E9] bg-[#FAFAFB] shrink-0">
         {messages.length > 0 && !busy && (
-          <div className="flex items-center gap-1.5 mb-2 overflow-x-auto pb-0.5 kanban-scroll">
-            {QUICK_PROMPTS.map((prompt) => (
+          <div className="flex items-center gap-1.5 mb-2 overflow-x-auto pb-0.5 no-scrollbar kanban-scroll">
+            {quickPrompts.map((prompt) => (
               <button
                 key={prompt}
                 type="button"
                 onClick={() => onDraftChange(prompt)}
-                className="px-2.5 py-1 text-[11.5px] text-[#475569] hover:text-[#1D4ED8] bg-white border border-[#E2E5E9] hover:border-[#BFDBFE] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="px-2.5 min-h-[34px] sm:min-h-0 py-1 text-[12px] sm:text-[11.5px] text-[#475569] hover:text-[#1D4ED8] bg-white border border-[#E2E5E9] hover:border-[#BFDBFE] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {prompt}
               </button>
@@ -409,7 +463,7 @@ export function ChiefDock({
               }
             }}
             placeholder="Message Elena to assign, steer, or review work…"
-            className="flex-1 resize-none text-[13.5px] text-[#111318] placeholder-[#94A3B8] focus:outline-none bg-transparent leading-relaxed min-h-[44px] max-h-[140px]"
+            className="flex-1 resize-none text-[16px] sm:text-[13.5px] text-[#111318] placeholder-[#94A3B8] focus:outline-none bg-transparent leading-relaxed min-h-[44px] max-h-[140px]"
           />
           {busy ? (
             <button
@@ -417,7 +471,7 @@ export function ChiefDock({
               onClick={onStopStreaming}
               aria-label="Stop Elena response"
               title="Stop streaming"
-              className="w-9 h-9 rounded-lg bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#B91C1C] border border-[#FECACA] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+              className="w-11 h-11 sm:w-9 sm:h-9 rounded-lg bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#B91C1C] border border-[#FECACA] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
             >
               <Square className="w-3.5 h-3.5 fill-current" />
             </button>
@@ -427,7 +481,7 @@ export function ChiefDock({
               disabled={!draftPrompt.trim()}
               onClick={handleSubmit}
               aria-label="Send message to Elena"
-              className="w-9 h-9 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white flex items-center justify-center shrink-0 transition-colors disabled:opacity-40 cursor-pointer"
+              className="w-11 h-11 sm:w-9 sm:h-9 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white flex items-center justify-center shrink-0 transition-colors disabled:opacity-40 cursor-pointer"
             >
               <ArrowUp className="w-4 h-4" />
             </button>

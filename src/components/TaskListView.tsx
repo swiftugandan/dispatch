@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { ArrowDown, ArrowUp, Plus } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronRight, Plus } from 'lucide-react';
 import { ActorAvatar } from './ActorAvatar';
 import {
   ACTOR_ROSTER,
@@ -8,6 +8,7 @@ import {
   type PriorityLevel,
   type WorkerActorId,
 } from '../shared/types';
+import { formatRelativeTime } from '../shared/format';
 import type { StoredTask } from '../lib/store';
 
 interface TaskListViewProps {
@@ -31,14 +32,7 @@ const PRIORITY_TEXT: Record<PriorityLevel, string> = {
 
 function formatShortTime(ts: StoredTask['updatedAt']): string {
   if (!ts || typeof ts.toDate !== 'function') return '—';
-  const d = ts.toDate();
-  const now = Date.now();
-  const diffMin = Math.floor((now - d.getTime()) / 60000);
-  if (diffMin < 1) return 'Just now';
-  if (diffMin < 60) return `${diffMin}m ago`;
-  const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h ago`;
-  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  return formatRelativeTime(ts.toDate().getTime());
 }
 
 export function TaskListView({
@@ -136,9 +130,74 @@ export function TaskListView({
   );
 
   return (
-    <div className="flex-1 overflow-auto p-5 kanban-scroll">
-      <div className="bg-white border border-[#E2E5E9] rounded-xl overflow-hidden">
-        <table className="w-full border-collapse min-w-[760px]">
+    <div className="flex-1 overflow-auto p-4 sm:p-5 kanban-scroll pb-[max(1.25rem,env(safe-area-inset-bottom))]">
+      {/* Mobile touch-friendly stacked rows (< md) */}
+      <div className="md:hidden bg-white border border-[#E2E5E9] rounded-xl divide-y divide-[#F1F5F9] overflow-hidden">
+        {sorted.map((task) => {
+          const isRunning = Boolean(activeWorkerTaskIds[task.id]);
+          const meta = task.assigneeId !== 'none' ? ACTOR_ROSTER[task.assigneeId] : null;
+          const statusText = isRunning
+            ? liveCaptions[task.id] || 'Executing…'
+            : task.deliverable
+              ? 'Draft ready'
+              : task.liveStatus || '';
+
+          return (
+            <button
+              key={task.id}
+              type="button"
+              onClick={() => onSelectTask(task)}
+              className="w-full text-left px-4 py-3.5 min-h-[68px] flex items-center justify-between gap-3 active:bg-[#F8FAFC] hover:bg-[#F8FAFC] transition-colors cursor-pointer"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 text-[11.5px] text-[#64748B] tabular-nums">
+                  <span className="font-mono font-medium text-[#475569]">{task.code}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{COLUMN_LABELS[task.column]}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className={`capitalize font-medium ${PRIORITY_TEXT[task.priority]}`}>
+                    {task.priority}
+                  </span>
+                </div>
+                <div className="mt-1 text-[14px] font-semibold text-[#111318] leading-snug line-clamp-2">
+                  {task.title}
+                </div>
+                <div className="mt-2 flex items-center gap-2 text-[12px] min-w-0">
+                  {meta ? (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <ActorAvatar actorId={meta.id} size="xs" active={isRunning} />
+                      <span className="font-medium text-[#334155]">{meta.name}</span>
+                    </div>
+                  ) : (
+                    <span className="text-[#64748B] shrink-0">Unassigned</span>
+                  )}
+                  {statusText && (
+                    <>
+                      <span aria-hidden="true" className="text-[#CBD5E1] shrink-0">·</span>
+                      <span
+                        className={`truncate ${
+                          isRunning
+                            ? 'text-[#1D4ED8] font-medium'
+                            : task.deliverable
+                              ? 'text-[#15803D]'
+                              : 'text-[#64748B]'
+                        }`}
+                      >
+                        {statusText}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-[#94A3B8] shrink-0" />
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Tablet & Desktop sortable table (md+) */}
+      <div className="hidden md:block bg-white border border-[#E2E5E9] rounded-xl overflow-hidden">
+        <table className="w-full border-collapse">
           <thead className="bg-[#F9FAFB] border-b border-[#E5E7EB]">
             <tr>
               <SortHeader label="ID" id="code" className="w-20" />
@@ -146,10 +205,10 @@ export function TaskListView({
               <SortHeader label="Stage" id="column" className="w-32" />
               <SortHeader label="Priority" id="priority" className="w-24" />
               <SortHeader label="Agent" id="assignee" className="w-36" />
-              <th className="text-left font-medium text-[12px] text-[#64748B] px-3 py-2.5 w-48">
+              <th className="hidden lg:table-cell text-left font-medium text-[12px] text-[#64748B] px-3 py-2.5 w-48">
                 Status
               </th>
-              <th className="text-right font-medium text-[12px] text-[#64748B] px-4 py-2.5 w-24">
+              <th className="hidden lg:table-cell text-right font-medium text-[12px] text-[#64748B] px-4 py-2.5 w-24">
                 Updated
               </th>
             </tr>
@@ -168,7 +227,7 @@ export function TaskListView({
                 <tr
                   key={task.id}
                   onClick={() => onSelectTask(task)}
-                  className="hover:bg-[#F8FAFC] transition-colors cursor-pointer group h-11"
+                  className="hover:bg-[#F8FAFC] transition-colors cursor-pointer group h-12"
                 >
                   <td className="px-3 py-2.5 font-mono text-[12px] text-[#475569] tabular-nums whitespace-nowrap">
                     {task.code}
@@ -191,13 +250,13 @@ export function TaskListView({
                         <span className="text-[12.5px] text-[#334155]">{meta.name}</span>
                       </div>
                     ) : (
-                      <span className="text-[12px] text-[#94A3B8]">Unassigned</span>
+                      <span className="text-[12px] text-[#64748B]">Unassigned</span>
                     )}
                   </td>
-                  <td className={`px-3 py-2.5 text-[12px] truncate max-w-[200px] ${isRunning ? 'text-[#1D4ED8] font-medium' : task.deliverable ? 'text-[#15803D]' : 'text-[#64748B]'}`}>
+                  <td className={`hidden lg:table-cell px-3 py-2.5 text-[12px] truncate max-w-[200px] ${isRunning ? 'text-[#1D4ED8] font-medium' : task.deliverable ? 'text-[#15803D]' : 'text-[#64748B]'}`}>
                     {statusText}
                   </td>
-                  <td className="px-4 py-2.5 text-right text-[12px] text-[#64748B] tabular-nums whitespace-nowrap">
+                  <td className="hidden lg:table-cell px-4 py-2.5 text-right text-[12px] text-[#64748B] tabular-nums whitespace-nowrap">
                     {formatShortTime(task.updatedAt)}
                   </td>
                 </tr>

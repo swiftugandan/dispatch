@@ -208,12 +208,16 @@
           "type": "string",
           "maxLength": 100
         },
+        "version": {
+          "type": "string",
+          "maxLength": 64
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
         }
       },
-      "required": ["ownerId", "sessionKey", "totalChunks", "byteLength", "model", "updatedAt"]
+      "required": ["ownerId", "sessionKey", "totalChunks", "byteLength", "model", "version", "updatedAt"]
     },
     "CheckpointChunk": {
       "title": "CheckpointChunk",
@@ -233,12 +237,129 @@
         "index": {
           "type": "integer"
         },
+        "version": {
+          "type": "string",
+          "maxLength": 64
+        },
         "data": {
           "type": "string",
           "maxLength": 450000
         }
       },
-      "required": ["ownerId", "sessionKey", "index", "data"]
+      "required": ["ownerId", "sessionKey", "index", "version", "data"]
+    },
+    "WorkspaceSettings": {
+      "title": "WorkspaceSettings",
+      "description": "Owner-scoped admin and automation settings for Chief of Staff, specialist actors, and board defaults.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "autoReportEnabled": {
+          "type": "boolean"
+        },
+        "autoDispatchEnabled": {
+          "type": "boolean"
+        },
+        "maxAutoRevisions": {
+          "type": "integer"
+        },
+        "defaultPriority": {
+          "type": "string",
+          "enum": ["low", "medium", "high"]
+        },
+        "disabledActors": {
+          "type": "array",
+          "description": "Up to 4 paused worker actor IDs from ['sora', 'marcus', 'devon', 'nadia']."
+        },
+        "chiefCustomGuidance": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "chiefModel": {
+          "type": "string",
+          "enum": ["gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+        },
+        "workerModel": {
+          "type": "string",
+          "enum": ["gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "autoReportEnabled",
+        "autoDispatchEnabled",
+        "maxAutoRevisions",
+        "defaultPriority",
+        "disabledActors",
+        "chiefCustomGuidance",
+        "chiefModel",
+        "workerModel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AgentOverride": {
+      "title": "AgentOverride",
+      "description": "Optional per-agent role, specialty, instructions, and model override owned by the workspace user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorId": {
+          "type": "string",
+          "enum": ["elena", "sora", "marcus", "devon", "nadia"]
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "specialty": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "instructions": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "model": {
+          "type": "string",
+          "enum": ["default", "gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "actorId",
+        "role",
+        "specialty",
+        "instructions",
+        "model",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -265,6 +386,14 @@
     "/users/{userId}/checkpoints/{sessionKey}/chunks/{chunkId}": {
       "schema": { "$ref": "#/entities/CheckpointChunk" },
       "description": "Individual base64 chunks holding a libfx session checkpoint under Firestore's 1 MiB limit."
+    },
+    "/users/{userId}/settings/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSettings" },
+      "description": "Owner-scoped admin settings for automation, specialist availability, and board defaults."
+    },
+    "/users/{userId}/agents/{actorId}": {
+      "schema": { "$ref": "#/entities/AgentOverride" },
+      "description": "Per-agent custom role, specialty, instructions, and optional model override."
     }
   }
 }

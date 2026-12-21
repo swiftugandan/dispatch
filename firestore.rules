@@ -50,6 +50,52 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidWorkspaceSettings(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.autoReportEnabled is bool
+        && data.autoDispatchEnabled is bool
+        && data.maxAutoRevisions is int
+        && data.maxAutoRevisions >= 0
+        && data.maxAutoRevisions <= 3
+        && data.defaultPriority is string
+        && data.defaultPriority in ['low', 'medium', 'high']
+        && data.disabledActors is list
+        && data.disabledActors.size() <= 4
+        && data.disabledActors.hasOnly(['sora', 'marcus', 'devon', 'nadia'])
+        && data.chiefCustomGuidance is string
+        && data.chiefCustomGuidance.size() <= 1000
+        && data.chiefModel is string
+        && data.chiefModel in ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite']
+        && data.workerModel is string
+        && data.workerModel in ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgentOverride(data, userId, actorId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.actorId is string
+        && data.actorId == actorId
+        && data.actorId in ['elena', 'sora', 'marcus', 'devon', 'nadia']
+        && data.role is string
+        && data.role.size() >= 1
+        && data.role.size() <= 60
+        && data.specialty is string
+        && data.specialty.size() <= 240
+        && data.instructions is string
+        && data.instructions.size() <= 4000
+        && data.model is string
+        && data.model in ['default', 'gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidTask(data, userId) {
       return data.ownerId is string
         && data.ownerId == userId
@@ -103,6 +149,10 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidActionAt(list, idx) {
+      return list.size() <= idx || (list[idx] is string && list[idx].size() <= 200);
+    }
+
     function isValidChiefMessage(data, userId) {
       return data.ownerId is string
         && data.ownerId == userId
@@ -115,7 +165,22 @@ service cloud.firestore {
         && data.content.size() <= 16000
         && data.actions is list
         && data.actions.size() <= 16
-        && (data.actions.size() == 0 || (data.actions[0] is string && data.actions[0].size() <= 200))
+        && isValidActionAt(data.actions, 0)
+        && isValidActionAt(data.actions, 1)
+        && isValidActionAt(data.actions, 2)
+        && isValidActionAt(data.actions, 3)
+        && isValidActionAt(data.actions, 4)
+        && isValidActionAt(data.actions, 5)
+        && isValidActionAt(data.actions, 6)
+        && isValidActionAt(data.actions, 7)
+        && isValidActionAt(data.actions, 8)
+        && isValidActionAt(data.actions, 9)
+        && isValidActionAt(data.actions, 10)
+        && isValidActionAt(data.actions, 11)
+        && isValidActionAt(data.actions, 12)
+        && isValidActionAt(data.actions, 13)
+        && isValidActionAt(data.actions, 14)
+        && isValidActionAt(data.actions, 15)
         && data.createdAt is timestamp;
     }
 
@@ -129,13 +194,16 @@ service cloud.firestore {
         && isValidId(data.sessionKey)
         && data.totalChunks is int
         && data.totalChunks >= 0
-        && data.totalChunks <= 20
+        && data.totalChunks <= 14
         && data.byteLength is int
         && data.byteLength >= 0
-        && data.byteLength <= 4500000
+        && data.byteLength <= 4194304
         && data.model is string
         && data.model.size() >= 1
         && data.model.size() <= 100
+        && data.version is string
+        && data.version.size() >= 1
+        && data.version.size() <= 64
         && data.updatedAt is timestamp;
     }
 
@@ -149,7 +217,10 @@ service cloud.firestore {
         && isValidId(data.sessionKey)
         && data.index is int
         && data.index >= 0
-        && data.index < 20
+        && data.index < 14
+        && data.version is string
+        && data.version.size() >= 1
+        && data.version.size() <= 64
         && data.data is string
         && data.data.size() <= 450000;
     }
@@ -177,7 +248,78 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['seeded', 'updatedAt'])
         );
-      allow delete: if false;
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(docId);
+    }
+
+    // --- Workspace Admin Settings ---
+    match /users/{userId}/settings/{docId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(docId);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(docId)
+        && isValidWorkspaceSettings(incoming(), userId)
+        && incoming().keys().hasAll([
+          'ownerId', 'autoReportEnabled', 'autoDispatchEnabled', 'maxAutoRevisions',
+          'defaultPriority', 'disabledActors', 'chiefCustomGuidance',
+          'chiefModel', 'workerModel', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'autoReportEnabled', 'autoDispatchEnabled', 'maxAutoRevisions',
+          'defaultPriority', 'disabledActors', 'chiefCustomGuidance',
+          'chiefModel', 'workerModel', 'createdAt', 'updatedAt'
+        ])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(docId)
+        && isValidWorkspaceSettings(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'autoReportEnabled',
+          'autoDispatchEnabled',
+          'maxAutoRevisions',
+          'defaultPriority',
+          'disabledActors',
+          'chiefCustomGuidance',
+          'chiefModel',
+          'workerModel',
+          'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(docId);
+    }
+
+    // --- Per-Agent Definitions & Instructions Overrides ---
+    match /users/{userId}/agents/{actorId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(actorId);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(actorId)
+        && isValidAgentOverride(incoming(), userId, actorId)
+        && incoming().keys().hasAll([
+          'ownerId', 'actorId', 'role', 'specialty', 'instructions', 'model', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'actorId', 'role', 'specialty', 'instructions', 'model', 'createdAt', 'updatedAt'
+        ])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(actorId)
+        && isValidAgentOverride(incoming(), userId, actorId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().actorId == existing().actorId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'role', 'specialty', 'instructions', 'model', 'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(actorId);
     }
 
     // --- Kanban Tasks ---
@@ -264,8 +406,8 @@ service cloud.firestore {
         && isValidId(userId)
         && isValidId(sessionKey)
         && isValidCheckpointMeta(incoming(), userId, sessionKey)
-        && incoming().keys().hasAll(['ownerId', 'sessionKey', 'totalChunks', 'byteLength', 'model', 'updatedAt'])
-        && incoming().keys().hasOnly(['ownerId', 'sessionKey', 'totalChunks', 'byteLength', 'model', 'updatedAt'])
+        && incoming().keys().hasAll(['ownerId', 'sessionKey', 'totalChunks', 'byteLength', 'model', 'version', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'sessionKey', 'totalChunks', 'byteLength', 'model', 'version', 'updatedAt'])
         && incoming().updatedAt == request.time;
       allow update: if isOwner(userId)
         && isValidId(userId)
@@ -274,7 +416,7 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().sessionKey == existing().sessionKey
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['totalChunks', 'byteLength', 'model', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['totalChunks', 'byteLength', 'model', 'version', 'updatedAt']);
       allow delete: if isOwner(userId) && isValidId(userId) && isValidId(sessionKey);
 
       match /chunks/{chunkId} {
@@ -285,8 +427,8 @@ service cloud.firestore {
           && isValidId(sessionKey)
           && isValidId(chunkId)
           && isValidCheckpointChunk(incoming(), userId, sessionKey)
-          && incoming().keys().hasAll(['ownerId', 'sessionKey', 'index', 'data'])
-          && incoming().keys().hasOnly(['ownerId', 'sessionKey', 'index', 'data'])
+          && incoming().keys().hasAll(['ownerId', 'sessionKey', 'index', 'version', 'data'])
+          && incoming().keys().hasOnly(['ownerId', 'sessionKey', 'index', 'version', 'data'])
           && exists(/databases/$(database)/documents/users/$(userId)/checkpoints/$(sessionKey))
           && get(/databases/$(database)/documents/users/$(userId)/checkpoints/$(sessionKey)).data.ownerId == request.auth.uid;
         allow update: if isOwner(userId)
@@ -297,7 +439,7 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().sessionKey == existing().sessionKey
           && incoming().index == existing().index
-          && incoming().diff(existing()).affectedKeys().hasOnly(['data'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['version', 'data'])
           && exists(/databases/$(database)/documents/users/$(userId)/checkpoints/$(sessionKey))
           && get(/databases/$(database)/documents/users/$(userId)/checkpoints/$(sessionKey)).data.ownerId == request.auth.uid;
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(sessionKey) && isValidId(chunkId);

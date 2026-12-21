@@ -25,13 +25,15 @@ Powered by [`libfx`](https://fx.sh/docs/lib) (`libfx/node`), Gemini (`gemini-hel
   - **Activity** — chronological timeline of assignments, tool calls, handoffs, and reviews with expandable details.
 - **Live Research Tools**: Built-in server-side web search (Google News RSS + Hacker News Algolia) and public URL fetching (`read_url`).
 - **Isolated Compute Sandbox**: Each task card gets its own per-user, per-task workspace directory outside the app repository supporting **Python (`python3`)**, **JavaScript (`node`)**, **TypeScript (`bun`)**, **C (`gcc`)**, and allowlisted file utilities with strict path/symlink confinement, scrubbed environment variables (no API keys exposed), 20-second timeouts, 256 KB per-file limits, and 5 MB per-task quotas.
-- **Persistence & Checkpoints**: Tasks, logs, messages, and chunked `libfx` session checkpoints are persisted in Firestore under strict owner-scoped security rules (`firestore.rules`).
-- **Prompt Caching Optimizations**: Static system instructions (daily date anchor moved to per-turn input), compact board snapshots, unchanged-snapshot deduplication across checkpointed turns, and server-side cache token usage logging.
+- **Admin Settings & Agent Customization**: Configure default priority, automatic reporting/dispatch, max auto-revisions (`0–3`), per-role AI model selection (`gemini-helium`, `gemini-4-hydrogen`, `gemini-3.5-flash-lite`), custom Chief guidance, paused specialists, and per-agent role, specialty, instructions, and model overrides with unsaved-changes protection.
+- **Persistence & Checkpoints**: Tasks, logs, messages, settings, agent overrides, and chunked `libfx` session checkpoints are persisted in Firestore under strict owner-scoped security rules (`firestore.rules`) with transactional writes and cascading deletes.
+- **Prompt Caching & Observability**: Static system instructions, content-hashed board snapshots, unchanged-snapshot deduplication across checkpointed turns, and per-run model/token/cache-hit metrics logged to the card Activity timeline.
 - **Keyboard Shortcuts**:
   - `Cmd/Ctrl + K` — focus search
   - `Cmd/Ctrl + /` — collapse/expand Elena’s dock
+  - `ArrowLeft` / `ArrowRight` — step between cards in the inspector
   - `N` — create a new Backlog card
-  - `Esc` — close modal or inspector drawer
+  - `Esc` — close modal, sheet, or inspector drawer
 
 ## Tech Stack
 
@@ -45,13 +47,17 @@ Powered by [`libfx`](https://fx.sh/docs/lib) (`libfx/node`), Gemini (`gemini-hel
 ├── server.ts                  # Express server, libfx SSE endpoints, research & chief tools
 ├── server/
 │   ├── firebaseAuth.ts        # RS256 Firebase ID token verification middleware
+│   ├── urlSafety.ts           # SSRF guard: IPv4/IPv6/DNS checks & safe manual redirects
 │   └── workspaceSandbox.ts    # Per-task isolated filesystem & allowlisted command runner
 ├── src/
 │   ├── App.tsx                # Auth gate, Firestore listeners, auto-report queue, layout
-│   ├── shared/types.ts        # Shared DTOs, actor roster, validation limits
-│   ├── lib/                   # Firebase client, Firestore store, SSE stream helper
+│   ├── shared/                # Shared DTOs, actor roster, limits, formatting helpers
+│   ├── hooks/                 # Shared UI hooks (focus trap)
+│   ├── lib/                   # Firebase client, transactional Firestore store, SSE helper
 │   └── components/            # ActorStage, WorkspaceToolbar, KanbanBoard, TaskListView,
-│                              # ChiefDock, TaskModals (New Task & Inspector), MarkdownView
+│                              # ChiefDock, TaskModals, AdminSettingsModal, ToastHost, MarkdownView
+├── tests/
+│   └── core.test.ts           # Unit tests for URL safety and shared formatting utilities
 ├── firestore.rules            # Strict owner-scoped Firestore security rules
 ├── firebase-blueprint.json    # Firestore data schema blueprint
 └── .env.example               # Required environment variable template
@@ -86,10 +92,12 @@ npm run dev
 
 The server listens on `http://localhost:3000` with Vite middleware enabled.
 
-### Typecheck & Build
+### Typecheck, Test & Build
 
 ```bash
 npm run lint
+npm run lint:rules
+npm test
 npm run build
 npm start
 ```
@@ -98,10 +106,11 @@ npm start
 
 | Route | Method | Auth | Purpose |
 | --- | --- | --- | --- |
-| `/api/health` | `GET` | Public | Server health, `libfx` backend info, active worker list |
-| `/api/chief/chat` | `POST` (SSE) | Server key | Chief of Staff (`Elena`) turn & automatic `worker_report` handoffs |
-| `/api/agent/run` | `POST` (SSE) | Optional Bearer* | Run specialist worker turn (*Firebase token unlocks compute sandbox tools) |
-| `/api/agent/steer` | `POST` | — | Inject mid-run steering guidance into an active worker turn |
+| `/api/health` | `GET` | Public | Minimal server health (`ok`, `computeSandbox`) |
+| `/api/admin/status` | `GET` | Bearer | Runtime status, sandbox limits, and tenant-scoped active workers |
+| `/api/chief/chat` | `POST` (SSE) | Bearer | Chief of Staff (`Elena`) turn & automatic `worker_report` handoffs |
+| `/api/agent/run` | `POST` (SSE) | Bearer | Run specialist worker turn with isolated compute sandbox tools |
+| `/api/agent/steer` | `POST` | Bearer | Inject mid-run steering guidance into an active worker turn |
 | `/api/workspace/:taskId/files` | `GET` | Bearer | List files and quota usage in the task’s sandbox workspace |
 | `/api/workspace/:taskId/file` | `GET` | Bearer | Preview a text file safely (`?path=...`) |
 | `/api/workspace/:taskId/download` | `GET` | Bearer | Download an artifact as an attachment (`?path=...`) |
@@ -110,9 +119,10 @@ npm start
 ## Security Notes
 
 - **Secrets**: `GEMINI_API_KEY` stays strictly server-side and is scrubbed from every sandboxed subprocess environment.
-- **Sandbox Isolation**: Commands run with `shell: false` against an explicit allowlist, relative paths are resolved and checked against symlink escapes, and downloaded files include `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment`.
-- **Network Safety**: `read_url` restricts schemes to `http`/`https` and blocks loopback, private, and link-local metadata hosts.
-- **Database Rules**: `firestore.rules` enforces verified ownership (`request.auth.uid == userId`), strict field whitelists, and size bounds on every document.
+- **Tenant Isolation**: Every agent, chief, steering, workspace, and status endpoint requires a verified Firebase Bearer ID token and scopes active runs and workspace directories by `ownerId`.
+- **Sandbox Isolation**: Commands run with `shell: false` against an explicit allowlist, process groups are terminated on abort or shutdown, relative paths are resolved and checked against symlink escapes, and downloaded files include `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment`.
+- **Network Safety**: `web_search` and `read_url` enforce `http`/`https`, reject embedded credentials and non-canonical IPs, resolve DNS to block loopback/private/CGNAT/link-local/IPv4-mapped IPv6 addresses, and validate every redirect hop manually.
+- **Database Rules**: `firestore.rules` enforces verified ownership (`request.auth.uid == userId`), strict field whitelists, owner-only profile/settings access, and size bounds on every document.
 
 ## License
 

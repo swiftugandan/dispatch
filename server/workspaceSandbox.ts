@@ -44,13 +44,14 @@ const ALLOWED_COMMANDS = new Set([
   'sed',
   'awk',
   'jq',
-  'tar',
   'touch',
   'stat',
   'test',
   'basename',
   'dirname',
 ]);
+
+export const ALLOWED_COMMAND_LIST: string[] = Array.from(ALLOWED_COMMANDS).sort();
 
 const TASK_ID_RE = /^[a-zA-Z0-9_-]{1,96}$/;
 
@@ -162,10 +163,8 @@ export function listWorkspaceFiles(ownerId: string, taskId: string): {
   fileCount: number;
   maxFiles: number;
 } {
-  const safeTask = assertValidTaskId(taskId);
-  const ownerDir = path.resolve(WORKSPACE_BASE_DIR, getOwnerKey(ownerId));
-  const taskDir = path.resolve(ownerDir, safeTask);
-  if (!fs.existsSync(taskDir)) {
+  const taskDirReal = resolveExistingTaskDir(ownerId, taskId);
+  if (!taskDirReal) {
     return {
       files: [],
       totalBytes: 0,
@@ -174,7 +173,6 @@ export function listWorkspaceFiles(ownerId: string, taskId: string): {
       maxFiles: WORKSPACE_LIMITS.maxFiles,
     };
   }
-  const taskDirReal = fs.realpathSync(taskDir);
   const files: WorkspaceFileRecord[] = [];
   const totalBytes = walkWorkspace(taskDirReal, taskDirReal, files);
   files.sort((a, b) => a.path.localeCompare(b.path));
@@ -195,6 +193,20 @@ function isProbablyBinary(buf: Buffer): boolean {
   return false;
 }
 
+function resolveExistingTaskDir(ownerId: string, taskId: string): string | null {
+  const safeTask = assertValidTaskId(taskId);
+  const ownerDir = path.resolve(WORKSPACE_BASE_DIR, getOwnerKey(ownerId));
+  if (!ownerDir.startsWith(WORKSPACE_BASE_DIR + path.sep)) return null;
+  const taskDir = path.resolve(ownerDir, safeTask);
+  if (!taskDir.startsWith(ownerDir + path.sep)) return null;
+  if (!fs.existsSync(taskDir)) return null;
+  const real = fs.realpathSync(taskDir);
+  if (!real.startsWith(fs.realpathSync(WORKSPACE_BASE_DIR) + path.sep)) {
+    throw new Error('Access outside the workspace root is blocked.');
+  }
+  return real;
+}
+
 export function readWorkspaceFile(ownerId: string, taskId: string, relPath: string): {
   path: string;
   size: number;
@@ -202,7 +214,10 @@ export function readWorkspaceFile(ownerId: string, taskId: string, relPath: stri
   truncated: boolean;
   isBinary: boolean;
 } {
-  const taskDirReal = ensureTaskWorkspaceDir(ownerId, taskId);
+  const taskDirReal = resolveExistingTaskDir(ownerId, taskId);
+  if (!taskDirReal) {
+    throw new Error(`File not found: ${relPath}`);
+  }
   const target = resolveWorkspacePath(taskDirReal, relPath);
   if (target === taskDirReal || !fs.existsSync(target)) {
     throw new Error(`File not found: ${relPath}`);
@@ -235,7 +250,10 @@ export function readWorkspaceFileBuffer(ownerId: string, taskId: string, relPath
   filename: string;
   buffer: Buffer;
 } {
-  const taskDirReal = ensureTaskWorkspaceDir(ownerId, taskId);
+  const taskDirReal = resolveExistingTaskDir(ownerId, taskId);
+  if (!taskDirReal) {
+    throw new Error(`File not found: ${relPath}`);
+  }
   const target = resolveWorkspacePath(taskDirReal, relPath);
   if (target === taskDirReal || !fs.existsSync(target)) {
     throw new Error(`File not found: ${relPath}`);
@@ -319,45 +337,69 @@ export function deleteTaskWorkspace(ownerId: string, taskId: string): void {
   const taskDir = path.resolve(ownerDir, safeTask);
   if (!taskDir.startsWith(ownerDir + path.sep)) return;
   if (fs.existsSync(taskDir)) {
+    const stat = fs.lstatSync(taskDir);
+    if (stat.isSymbolicLink()) {
+      fs.unlinkSync(taskDir);
+      return;
+    }
     fs.rmSync(taskDir, { recursive: true, force: true });
   }
 }
 
-const DISALLOWED_HOST_PREFIXES = [
-  '/etc',
-  '/proc',
-  '/sys',
-  '/root',
-  '/app',
-  '/home',
-  '/tmp',
-  '/var',
-  '/dev',
-  '/opt',
-  '/run',
-  '/mnt',
-  '/srv',
-];
+const DISALLOWED_FIND_FLAGS = new Set([
+  '-exec',
+  '-execdir',
+  '-ok',
+  '-okdir',
+  '-fprint',
+  '-fprint0',
+  '-fprintf',
+  '-fls',
+]);
+
+function checkPathTokenInsideWorkspace(taskDirReal: string, token: string): void {
+  if (!token || token === '/dev/null') return;
+  if (token.startsWith('~')) {
+    throw new Error(`Tilde path expansion is not allowed: ${token}`);
+  }
+  // Reject absolute host paths unless strictly inside the task workspace.
+  if (token.startsWith('/') && !token.startsWith('//')) {
+    const resolved = path.resolve(token);
+    if (resolved !== taskDirReal && !resolved.startsWith(taskDirReal + path.sep)) {
+      throw new Error(`Argument references disallowed host path: ${token}`);
+    }
+  }
+  if (token.includes('..')) {
+    const candidate = path.resolve(taskDirReal, token);
+    if (candidate !== taskDirReal && !candidate.startsWith(taskDirReal + path.sep)) {
+      throw new Error(`Argument traverses outside workspace: ${token}`);
+    }
+  }
+}
 
 function validateArgsInsideWorkspace(taskDirReal: string, cmd: string, args: string[]): void {
   for (const arg of args) {
     if (arg.includes('\0')) {
       throw new Error('Invalid null byte in command argument.');
     }
-    if (cmd !== 'echo') {
-      if (arg.startsWith('~')) {
-        throw new Error(`Tilde path expansion is not allowed: ${arg}`);
-      }
-      const lower = arg.toLowerCase();
-      for (const prefix of DISALLOWED_HOST_PREFIXES) {
-        if (lower === prefix || lower.startsWith(`${prefix}/`)) {
-          throw new Error(`Argument references disallowed host path: ${arg}`);
-        }
-      }
-      if (arg.includes('..')) {
-        const candidate = path.resolve(taskDirReal, arg);
-        if (candidate !== taskDirReal && !candidate.startsWith(taskDirReal + path.sep)) {
-          throw new Error(`Argument traverses outside workspace: ${arg}`);
+    if (cmd === 'find' && DISALLOWED_FIND_FLAGS.has(arg)) {
+      throw new Error(`Flag "${arg}" is not allowed with find in the sandbox.`);
+    }
+    if (cmd === 'echo') continue;
+
+    // Inspect both bare args and --flag=value segments.
+    checkPathTokenInsideWorkspace(taskDirReal, arg);
+    const eqIdx = arg.indexOf('=');
+    if (arg.startsWith('-') && eqIdx > 0) {
+      checkPathTokenInsideWorkspace(taskDirReal, arg.slice(eqIdx + 1));
+    }
+
+    // If a non-flag argument resolves to an existing path inside the workspace, ensure it isn't a symlink escaping it.
+    if (!arg.startsWith('-') && !arg.includes('://') && arg.length < 300) {
+      const candidate = path.resolve(taskDirReal, arg);
+      if (candidate === taskDirReal || candidate.startsWith(taskDirReal + path.sep)) {
+        if (fs.existsSync(candidate)) {
+          assertNoSymlinkEscape(taskDirReal, candidate);
         }
       }
     }
@@ -379,6 +421,29 @@ function buildScrubbedEnv(taskDirReal: string): NodeJS.ProcessEnv {
   };
 }
 
+const activeChildProcesses = new Set<ReturnType<typeof spawn>>();
+
+function killProcessGroup(child: ReturnType<typeof spawn>): void {
+  try {
+    if (child.pid) {
+      process.kill(-child.pid, 'SIGKILL');
+    }
+  } catch {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // already exited
+    }
+  }
+}
+
+export function cleanupAllSandboxProcesses(): void {
+  for (const child of activeChildProcesses) {
+    killProcessGroup(child);
+  }
+  activeChildProcesses.clear();
+}
+
 export interface CommandRunResult {
   command: string;
   args: string[];
@@ -388,6 +453,7 @@ export interface CommandRunResult {
   stdout: string;
   stderr: string;
   truncated: boolean;
+  quotaExceeded?: boolean;
 }
 
 export async function runSandboxCommand(
@@ -396,6 +462,7 @@ export async function runSandboxCommand(
   rawCommand: string,
   rawArgs: string[],
   timeoutMsInput?: number,
+  signal?: AbortSignal,
 ): Promise<CommandRunResult> {
   const taskDirReal = ensureTaskWorkspaceDir(ownerId, taskId);
   const cmd = rawCommand.trim();
@@ -428,6 +495,10 @@ export async function runSandboxCommand(
     WORKSPACE_LIMITS.maxTimeoutMs,
   );
 
+  if (signal?.aborted) {
+    throw new Error('Command aborted before start.');
+  }
+
   const startedAt = Date.now();
   return new Promise<CommandRunResult>((resolve, reject) => {
     const child = spawn(executable, finalArgs, {
@@ -437,26 +508,29 @@ export async function runSandboxCommand(
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
     });
+    activeChildProcesses.add(child);
 
     let stdoutBuf = Buffer.alloc(0);
     let stderrBuf = Buffer.alloc(0);
     let truncated = false;
     let timedOut = false;
 
+    const onAbort = () => {
+      timedOut = true;
+      killProcessGroup(child);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        if (child.pid) {
-          process.kill(-child.pid, 'SIGKILL');
-        }
-      } catch {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // already exited
-        }
-      }
+      killProcessGroup(child);
     }, timeoutMs);
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      activeChildProcesses.delete(child);
+    };
 
     child.stdout?.on('data', (chunk: Buffer) => {
       if (stdoutBuf.byteLength < WORKSPACE_LIMITS.maxStdoutBytes) {
@@ -479,12 +553,21 @@ export async function runSandboxCommand(
     });
 
     child.on('error', (err) => {
-      clearTimeout(timer);
+      cleanup();
       reject(err);
     });
 
     child.on('close', (code) => {
-      clearTimeout(timer);
+      cleanup();
+      let quotaExceeded = false;
+      try {
+        const listing = listWorkspaceFiles(ownerId, taskId);
+        if (listing.totalBytes > WORKSPACE_LIMITS.maxTotalBytes) {
+          quotaExceeded = true;
+        }
+      } catch {
+        // ignore quota inspection errors
+      }
       resolve({
         command: cmd,
         args,
@@ -494,6 +577,7 @@ export async function runSandboxCommand(
         stdout: stdoutBuf.toString('utf8'),
         stderr: stderrBuf.toString('utf8'),
         truncated,
+        ...(quotaExceeded ? { quotaExceeded: true } : {}),
       });
     });
   });
@@ -508,6 +592,7 @@ export async function runSandboxCode(
   code: string,
   filename?: string,
   timeoutMs?: number,
+  signal?: AbortSignal,
 ): Promise<CommandRunResult & { file: string }> {
   const defaultName: Record<SandboxLanguage, string> = {
     python: 'script.py',
@@ -519,11 +604,11 @@ export async function runSandboxCode(
 
   let runResult: CommandRunResult;
   if (language === 'python') {
-    runResult = await runSandboxCommand(ownerId, taskId, 'python3', [saved.path], timeoutMs);
+    runResult = await runSandboxCommand(ownerId, taskId, 'python3', [saved.path], timeoutMs, signal);
   } else if (language === 'javascript') {
-    runResult = await runSandboxCommand(ownerId, taskId, 'node', [saved.path], timeoutMs);
+    runResult = await runSandboxCommand(ownerId, taskId, 'node', [saved.path], timeoutMs, signal);
   } else {
-    runResult = await runSandboxCommand(ownerId, taskId, 'bun', ['run', saved.path], timeoutMs);
+    runResult = await runSandboxCommand(ownerId, taskId, 'bun', ['run', saved.path], timeoutMs, signal);
   }
   return { ...runResult, file: saved.path };
 }

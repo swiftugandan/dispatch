@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { motion, MotionConfig } from 'framer-motion';
-import { ArrowRight, ArrowUpRight, ShieldCheck, Terminal, GitBranch, Search } from 'lucide-react';
+import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
+import { ArrowRight, ArrowUpRight, Menu, ShieldCheck, Terminal, GitBranch, Search, X } from 'lucide-react';
 import { ACTOR_PORTRAITS } from '../lib/actors';
 import {
   ACTOR_ROSTER,
@@ -17,6 +17,7 @@ const CRAFT_DETAIL_IMAGE = '/src/assets/images/dispatch_craft_detail_17978427077
 const EASE_LONDON: [number, number, number, number] = [0.22, 1, 0.36, 1];
 
 interface LandingPageProps {
+  isSignedIn?: boolean;
   signingIn: boolean;
   authError: string | null;
   onSignIn: () => void;
@@ -104,18 +105,29 @@ function EditorialImage({
   );
 }
 
-export function LandingPage({ signingIn, authError, onSignIn }: LandingPageProps) {
+export function LandingPage({ isSignedIn = false, signingIn, authError, onSignIn }: LandingPageProps) {
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const elena = ACTOR_ROSTER.elena;
+  const primaryActionLabel = isSignedIn
+    ? 'Open your workspace'
+    : signingIn
+    ? 'Opening Google Sign-In…'
+    : 'Open your workspace';
+  const navActionLabel = isSignedIn
+    ? 'Workspace'
+    : signingIn
+    ? 'Signing in…'
+    : 'Sign in';
 
   return (
     <MotionConfig reducedMotion="user">
       <div id="top" className="min-h-screen w-full overflow-x-clip bg-[#F6F7F8] text-[#111318] flex flex-col">
         {/* Top Bar Contract: strictly 3 balanced zones, single line, zero clutter */}
-        <header className="sticky top-0 z-40 h-16 bg-white/92 backdrop-blur-md border-b border-[#E2E5E9]">
-          <div className="max-w-[1380px] mx-auto h-full px-6 md:px-10 lg:px-12 flex items-center justify-between gap-8">
+        <header className="sticky top-0 z-40 h-14 sm:h-16 bg-white/92 backdrop-blur-md border-b border-[#E2E5E9]">
+          <div className="max-w-[1380px] mx-auto h-full px-4 sm:px-6 md:px-10 lg:px-12 flex items-center justify-between gap-4 md:gap-8">
             <a
               href="#top"
-              className="font-display text-[18px] font-bold tracking-[-0.035em] text-[#111318] whitespace-nowrap shrink-0"
+              className="font-display text-[17px] sm:text-[18px] font-bold tracking-[-0.035em] text-[#111318] whitespace-nowrap shrink-0"
             >
               Dispatch
             </a>
@@ -150,36 +162,77 @@ export function LandingPage({ signingIn, authError, onSignIn }: LandingPageProps
               </a>
             </nav>
 
-            <button
-              type="button"
-              disabled={signingIn}
-              onClick={onSignIn}
-              className="px-4 py-2 text-[13px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-sm transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
-            >
-              {signingIn ? 'Signing in…' : 'Sign in'}
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={!isSignedIn && signingIn}
+                onClick={onSignIn}
+                className="min-h-[40px] sm:min-h-0 px-3.5 sm:px-4 py-2 text-[13px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-sm transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
+              >
+                {navActionLabel}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen((prev) => !prev)}
+                aria-expanded={mobileMenuOpen}
+                aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+                className="md:hidden w-10 h-10 -mr-1.5 flex items-center justify-center text-[#111318] hover:bg-[#F3F4F6] rounded-sm transition-colors cursor-pointer"
+              >
+                {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+              </button>
+            </div>
           </div>
+
+          <AnimatePresence>
+            {mobileMenuOpen && (
+              <motion.nav
+                aria-label="Mobile navigation"
+                initial={{ opacity: 0, y: -6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.16, ease: EASE_LONDON }}
+                className="md:hidden bg-white border-b border-[#E2E5E9] shadow-lg px-4 py-2"
+              >
+                {[
+                  { href: '#model', label: 'Model' },
+                  { href: '#team', label: 'Team' },
+                  { href: '#capabilities', label: 'Capabilities' },
+                  { href: '#safeguards', label: 'Safeguards' },
+                ].map((item) => (
+                  <a
+                    key={item.href}
+                    href={item.href}
+                    onClick={() => setMobileMenuOpen(false)}
+                    className="flex items-center min-h-[44px] text-[15px] font-medium text-[#111318] border-b border-[#F1F5F9] last:border-b-0"
+                  >
+                    {item.label}
+                  </a>
+                ))}
+              </motion.nav>
+            )}
+          </AnimatePresence>
         </header>
 
         <main className="flex-1">
           {/* Section 1: Architectural Hero */}
-          <section className="bg-[#F6F7F8] pt-12 md:pt-16 lg:pt-20 pb-14 lg:pb-20">
-            <div className="max-w-[1380px] mx-auto px-6 md:px-10 lg:px-12">
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-end">
+          <section className="bg-[#F6F7F8] pt-8 sm:pt-12 md:pt-16 lg:pt-20 pb-12 sm:pb-14 lg:pb-20">
+            <div className="max-w-[1380px] mx-auto px-4 sm:px-6 md:px-10 lg:px-12">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 sm:gap-8 lg:gap-12 items-end">
                 <motion.div
                   initial={{ opacity: 0, y: 18 }}
                   animate={{ opacity: 1, y: 0 }}
                   transition={{ duration: 0.65, ease: EASE_LONDON }}
                   className="lg:col-span-7"
                 >
-                  <p className="text-[12.5px] font-medium tracking-[0.04em] uppercase text-[#4B5563] mb-5">
+                  <p className="text-[12px] sm:text-[12.5px] font-medium tracking-[0.04em] uppercase text-[#4B5563] mb-3.5 sm:mb-5">
                     Agent Operations Board
                   </p>
                   <h1
                     className="font-display font-semibold tracking-[-0.04em] text-[#111318]"
                     style={{
-                      fontSize: 'clamp(2.6rem, 5.1vw, 4.65rem)',
-                      lineHeight: 1.03,
+                      fontSize: 'clamp(2.15rem, 5.1vw, 4.65rem)',
+                      lineHeight: 1.04,
                       textWrap: 'balance',
                     }}
                   >
@@ -193,26 +246,26 @@ export function LandingPage({ signingIn, authError, onSignIn }: LandingPageProps
                   transition={{ duration: 0.65, delay: 0.08, ease: EASE_LONDON }}
                   className="lg:col-span-5 lg:pb-1.5"
                 >
-                  <p className="text-[15.5px] md:text-[16.5px] leading-[1.62] text-[#374151] max-w-[46ch]">
+                  <p className="text-[15px] sm:text-[15.5px] md:text-[16.5px] leading-[1.62] text-[#374151] max-w-[46ch]">
                     Place work into Backlog and speak only with Elena. She delegates to four
                     specialist agents, collects their reports automatically, and keeps every
                     deliverable and checkpoint in one calm board.
                   </p>
 
-                  <div className="mt-7 flex flex-wrap items-center gap-5">
+                  <div className="mt-6 sm:mt-7 flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-3.5 sm:gap-5">
                     <button
                       type="button"
-                      disabled={signingIn}
+                      disabled={!isSignedIn && signingIn}
                       onClick={onSignIn}
-                      className="inline-flex items-center gap-2.5 px-6 py-3 text-[14px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                      className="inline-flex items-center justify-center gap-2.5 min-h-[48px] sm:min-h-0 px-6 py-3 text-[14px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                     >
-                      <span>{signingIn ? 'Opening Google Sign-In…' : 'Open your workspace'}</span>
+                      <span>{primaryActionLabel}</span>
                       <ArrowRight className="w-4 h-4 shrink-0" />
                     </button>
 
                     <a
                       href="#model"
-                      className="inline-flex items-center gap-1.5 text-[14px] font-medium text-[#111318] hover:text-[#1D4ED8] transition-colors whitespace-nowrap shrink-0 py-1 border-b border-[#111318]/25 hover:border-[#1D4ED8]"
+                      className="inline-flex items-center justify-center sm:justify-start gap-1.5 min-h-[44px] sm:min-h-0 text-[14px] font-medium text-[#111318] hover:text-[#1D4ED8] transition-colors whitespace-nowrap shrink-0 py-1 sm:border-b sm:border-[#111318]/25 hover:border-[#1D4ED8]"
                     >
                       <span>Explore the model</span>
                     </a>
@@ -234,13 +287,13 @@ export function LandingPage({ signingIn, authError, onSignIn }: LandingPageProps
                 initial={{ opacity: 0, y: 20 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.75, delay: 0.14, ease: EASE_LONDON }}
-                className="mt-12 lg:mt-14"
+                className="mt-8 sm:mt-12 lg:mt-14"
               >
                 <div className="border border-[#DDE1E6] bg-white">
                   <EditorialImage
                     src={HERO_STUDIO_IMAGE}
                     alt="Five unprinted cotton folios arranged in sequence along a pale oak table in a north-lit London studio"
-                    className="w-full aspect-[16/9] lg:aspect-[21/9] max-h-[600px]"
+                    className="w-full aspect-[4/3] sm:aspect-[16/9] lg:aspect-[21/9] max-h-[600px]"
                     imgClassName="object-center"
                     fallbackLabel="Dispatch Studio — Five-stage agent workflow"
                   />
@@ -259,9 +312,9 @@ export function LandingPage({ signingIn, authError, onSignIn }: LandingPageProps
           </section>
 
           {/* Section 2: Operating Model */}
-          <section id="model" className="bg-white border-t border-[#E2E5E9] py-20 lg:py-28 scroll-mt-16">
-            <div className="max-w-[1380px] mx-auto px-6 md:px-10 lg:px-12">
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-16">
+          <section id="model" className="bg-white border-t border-[#E2E5E9] py-14 sm:py-20 lg:py-28 scroll-mt-16">
+            <div className="max-w-[1380px] mx-auto px-4 sm:px-6 md:px-10 lg:px-12">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-16">
                 <motion.div
                   initial={{ opacity: 0, y: 16 }}
                   whileInView={{ opacity: 1, y: 0 }}
@@ -339,6 +392,8 @@ export function LandingPage({ signingIn, authError, onSignIn }: LandingPageProps
                       <div
                         key={col}
                         className={`p-5 lg:p-6 bg-white flex flex-col justify-between gap-6 ${
+                          idx === 4 ? 'sm:col-span-2 lg:col-span-1' : ''
+                        } ${
                           idx < COLUMN_ORDER.length - 1 ? 'border-b lg:border-b-0 lg:border-r border-[#E2E5E9]' : ''
                         } ${idx % 2 === 0 && idx < 4 ? 'sm:border-r' : ''}`}
                       >
@@ -373,9 +428,9 @@ export function LandingPage({ signingIn, authError, onSignIn }: LandingPageProps
           </section>
 
           {/* Section 3: The Team Roster */}
-          <section id="team" className="bg-[#F6F7F8] border-t border-[#E2E5E9] py-20 lg:py-28 scroll-mt-16">
-            <div className="max-w-[1380px] mx-auto px-6 md:px-10 lg:px-12">
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-end mb-12 lg:mb-16">
+          <section id="team" className="bg-[#F6F7F8] border-t border-[#E2E5E9] py-14 sm:py-20 lg:py-28 scroll-mt-16">
+            <div className="max-w-[1380px] mx-auto px-4 sm:px-6 md:px-10 lg:px-12">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-end mb-10 sm:mb-12 lg:mb-16">
                 <div className="lg:col-span-7">
                   <p className="text-[12px] font-medium tracking-[0.06em] uppercase text-[#6B7280] mb-4">
                     The team
@@ -409,12 +464,12 @@ export function LandingPage({ signingIn, authError, onSignIn }: LandingPageProps
                   <EditorialImage
                     src={ACTOR_PORTRAITS.elena}
                     alt={`${elena.name}, ${elena.role}`}
-                    className="w-full aspect-[4/4] md:aspect-[4/5] md:h-full"
+                    className="w-full aspect-[4/3] sm:aspect-[16/10] md:aspect-[4/5] md:h-full"
                     imgClassName="object-top"
                     fallbackLabel={elena.name}
                   />
                 </div>
-                <div className="md:col-span-8 lg:col-span-9 p-7 md:p-10 lg:p-12 flex flex-col justify-between gap-8">
+                <div className="md:col-span-8 lg:col-span-9 p-5 sm:p-7 md:p-10 lg:p-12 flex flex-col justify-between gap-6 sm:gap-8">
                   <div>
                     <div className="flex flex-wrap items-baseline justify-between gap-3 mb-5 pb-4 border-b border-[#E2E5E9]">
                       <div>
@@ -511,9 +566,9 @@ export function LandingPage({ signingIn, authError, onSignIn }: LandingPageProps
           </section>
 
           {/* Section 4: Capabilities & Safeguards */}
-          <section id="capabilities" className="bg-white border-t border-[#E2E5E9] py-20 lg:py-28 scroll-mt-16">
-            <div className="max-w-[1380px] mx-auto px-6 md:px-10 lg:px-12">
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-16 items-start">
+          <section id="capabilities" className="bg-white border-t border-[#E2E5E9] py-14 sm:py-20 lg:py-28 scroll-mt-16">
+            <div className="max-w-[1380px] mx-auto px-4 sm:px-6 md:px-10 lg:px-12">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-16 items-start">
                 {/* Editorial Craft Visual */}
                 <motion.div
                   initial={{ opacity: 0, y: 16 }}
@@ -638,7 +693,7 @@ export function LandingPage({ signingIn, authError, onSignIn }: LandingPageProps
                       <div className="text-[#6B7280] mb-1">Auth & persistence</div>
                       <div className="font-medium text-[#111318]">Firebase & Firestore</div>
                     </div>
-                    <div>
+                    <div className="col-span-2 sm:col-span-1">
                       <div className="text-[#6B7280] mb-1">Workspace runtimes</div>
                       <div className="font-medium text-[#111318]">Node · Python · Bun · GCC</div>
                     </div>
@@ -649,8 +704,8 @@ export function LandingPage({ signingIn, authError, onSignIn }: LandingPageProps
           </section>
 
           {/* Section 5: Architectural Closing Band */}
-          <section className="bg-[#111318] text-white py-20 lg:py-28">
-            <div className="max-w-[1380px] mx-auto px-6 md:px-10 lg:px-12">
+          <section className="bg-[#111318] text-white py-16 sm:py-20 lg:py-28">
+            <div className="max-w-[1380px] mx-auto px-4 sm:px-6 md:px-10 lg:px-12">
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-end">
                 <div className="lg:col-span-8">
                   <p className="text-[12px] font-medium tracking-[0.06em] uppercase text-[#9CA3AF] mb-4">
@@ -659,27 +714,27 @@ export function LandingPage({ signingIn, authError, onSignIn }: LandingPageProps
                   <h2
                     className="font-display font-semibold tracking-[-0.035em] text-white"
                     style={{
-                      fontSize: 'clamp(2.25rem, 4.4vw, 3.85rem)',
+                      fontSize: 'clamp(2.1rem, 4.4vw, 3.85rem)',
                       lineHeight: 1.04,
                       textWrap: 'balance',
                     }}
                   >
                     Put the board to work.
                   </h2>
-                  <p className="mt-5 text-[16px] leading-[1.6] text-[#D1D5DB] max-w-[48ch]">
+                  <p className="mt-4 sm:mt-5 text-[15.5px] sm:text-[16px] leading-[1.6] text-[#D1D5DB] max-w-[48ch]">
                     Sign in with Google to open your private workspace, brief Elena, and watch
                     your first card move from Backlog to Done.
                   </p>
                 </div>
 
-                <div className="lg:col-span-4 lg:justify-self-end flex flex-col items-start lg:items-end gap-3">
+                <div className="lg:col-span-4 lg:justify-self-end flex flex-col items-stretch sm:items-start lg:items-end gap-3">
                   <button
                     type="button"
-                    disabled={signingIn}
+                    disabled={!isSignedIn && signingIn}
                     onClick={onSignIn}
-                    className="inline-flex items-center gap-2.5 px-7 py-3.5 text-[14.5px] font-medium text-[#111318] bg-white hover:bg-[#E5E7EB] rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                    className="inline-flex items-center justify-center gap-2.5 min-h-[48px] px-7 py-3.5 text-[14.5px] font-medium text-[#111318] bg-white hover:bg-[#E5E7EB] rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                   >
-                    <span>{signingIn ? 'Opening Google Sign-In…' : 'Open your workspace'}</span>
+                    <span>{primaryActionLabel}</span>
                     <ArrowUpRight className="w-4 h-4 shrink-0" />
                   </button>
                   {authError && (
@@ -694,8 +749,8 @@ export function LandingPage({ signingIn, authError, onSignIn }: LandingPageProps
         </main>
 
         {/* Quiet Editorial Footer */}
-        <footer className="bg-white border-t border-[#E2E5E9] py-10">
-          <div className="max-w-[1380px] mx-auto px-6 md:px-10 lg:px-12 flex flex-col md:flex-row md:items-center justify-between gap-6">
+        <footer className="bg-white border-t border-[#E2E5E9] pt-8 sm:pt-10 pb-[max(2rem,env(safe-area-inset-bottom))]">
+          <div className="max-w-[1380px] mx-auto px-4 sm:px-6 md:px-10 lg:px-12 flex flex-col md:flex-row md:items-center justify-between gap-5 sm:gap-6">
             <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
               <a
                 href="#top"
@@ -708,26 +763,26 @@ export function LandingPage({ signingIn, authError, onSignIn }: LandingPageProps
               </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-x-7 gap-y-2 text-[13px] text-[#4B5563]">
-              <a href="#model" className="hover:text-[#111318] transition-colors">
+            <div className="flex flex-wrap items-center gap-x-6 gap-y-1 text-[13.5px] sm:text-[13px] text-[#4B5563]">
+              <a href="#model" className="py-1.5 hover:text-[#111318] transition-colors">
                 Model
               </a>
-              <a href="#team" className="hover:text-[#111318] transition-colors">
+              <a href="#team" className="py-1.5 hover:text-[#111318] transition-colors">
                 Team
               </a>
-              <a href="#capabilities" className="hover:text-[#111318] transition-colors">
+              <a href="#capabilities" className="py-1.5 hover:text-[#111318] transition-colors">
                 Capabilities
               </a>
-              <a href="#safeguards" className="hover:text-[#111318] transition-colors">
+              <a href="#safeguards" className="py-1.5 hover:text-[#111318] transition-colors">
                 Safeguards
               </a>
               <button
                 type="button"
-                disabled={signingIn}
+                disabled={!isSignedIn && signingIn}
                 onClick={onSignIn}
-                className="font-medium text-[#1D4ED8] hover:text-[#1E40AF] transition-colors cursor-pointer disabled:opacity-50"
+                className="py-1.5 font-medium text-[#1D4ED8] hover:text-[#1E40AF] transition-colors cursor-pointer disabled:opacity-50"
               >
-                Sign in
+                {navActionLabel}
               </button>
             </div>
           </div>

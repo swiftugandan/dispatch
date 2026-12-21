@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { ArrowRight, Plus } from 'lucide-react';
+import { ArrowRight, Plus, Square } from 'lucide-react';
 import { ActorAvatar } from './ActorAvatar';
 import {
   ACTOR_ROSTER,
@@ -10,6 +10,7 @@ import {
   type PriorityLevel,
   type WorkerActorId,
 } from '../shared/types';
+import { countWords } from '../shared/format';
 import type { StoredTask } from '../lib/store';
 
 interface KanbanBoardProps {
@@ -28,6 +29,7 @@ interface KanbanBoardProps {
   onClearFilters: () => void;
   onAskChiefToTriage: () => void;
   onAskChiefToSteer: (task: StoredTask) => void;
+  onStopWorker?: (taskId: string) => void;
 }
 
 const PRIORITY_TEXT_CLASS: Record<PriorityLevel, string> = {
@@ -50,12 +52,6 @@ const EMPTY_LANE_COPY: Record<ColumnId, string> = {
   done: 'Approved deliverables land here.',
 };
 
-function countWords(text: string): number {
-  const trimmed = text.trim();
-  if (!trimmed) return 0;
-  return trimmed.split(/\s+/).length;
-}
-
 export function KanbanBoard({
   tasks,
   totalTaskCount,
@@ -72,16 +68,32 @@ export function KanbanBoard({
   onClearFilters,
   onAskChiefToTriage,
   onAskChiefToSteer,
+  onStopWorker,
 }: KanbanBoardProps) {
   const [draggingTaskId, setDraggingTaskId] = useState<string | null>(null);
   const [dragOverColumn, setDragOverColumn] = useState<ColumnId | null>(null);
+  const [activeMobileLane, setActiveMobileLane] = useState<ColumnId>('backlog');
+  const [didPickInitialLane, setDidPickInitialLane] = useState(false);
+
+  // Automatically pick the first non-empty lane on initial load for mobile users.
+  useEffect(() => {
+    if (didPickInitialLane || loading || tasks.length === 0) return;
+    const firstNonEmpty = COLUMN_ORDER.find((col) => tasks.some((t) => t.column === col));
+    if (firstNonEmpty) setActiveMobileLane(firstNonEmpty);
+    setDidPickInitialLane(true);
+  }, [didPickInitialLane, loading, tasks]);
 
   if (loading) {
     return (
-      <div className="flex-1 overflow-x-auto p-5 kanban-scroll">
-        <div className="grid grid-cols-5 gap-4 min-w-[1060px]">
-          {COLUMN_ORDER.map((col) => (
-            <div key={col} className="space-y-3">
+      <div className="flex-1 overflow-x-auto p-4 sm:p-5 kanban-scroll">
+        <div className="flex flex-col md:flex-row gap-4 items-stretch md:items-start">
+          {COLUMN_ORDER.map((col, idx) => (
+            <div
+              key={col}
+              className={`space-y-3 w-full md:w-[276px] lg:w-[250px] xl:flex-1 xl:min-w-[180px] shrink-0 xl:shrink ${
+                idx > 0 ? 'hidden md:block' : ''
+              }`}
+            >
               <div className="h-5 w-24 bg-[#E5E7EB] rounded animate-pulse" />
               <div className="h-28 bg-white border border-[#E2E5E9] rounded-xl animate-pulse" />
               <div className="h-24 bg-white border border-[#E2E5E9] rounded-xl animate-pulse opacity-60" />
@@ -94,8 +106,8 @@ export function KanbanBoard({
 
   if (totalTaskCount === 0) {
     return (
-      <div className="flex-1 flex items-center justify-center p-8">
-        <div className="max-w-lg w-full bg-white border border-[#E2E5E9] rounded-xl p-8 text-center">
+      <div className="flex-1 flex items-center justify-center p-4 sm:p-8">
+        <div className="max-w-lg w-full bg-white border border-[#E2E5E9] rounded-xl p-6 sm:p-8 text-center">
           <div className="flex items-center justify-center -space-x-2 mb-5">
             <ActorAvatar actorId="sora" size="md" />
             <ActorAvatar actorId="marcus" size="md" />
@@ -138,8 +150,8 @@ export function KanbanBoard({
 
   if (tasks.length === 0 && hasActiveFilters) {
     return (
-      <div className="flex-1 flex items-center justify-center p-8">
-        <div className="text-center max-w-sm bg-white border border-[#E2E5E9] rounded-xl px-8 py-7">
+      <div className="flex-1 flex items-center justify-center p-4 sm:p-8">
+        <div className="text-center max-w-sm w-full bg-white border border-[#E2E5E9] rounded-xl px-6 sm:px-8 py-6 sm:py-7">
           <p className="text-[14.5px] font-semibold text-[#111318]">
             No matching cards on the board
           </p>
@@ -201,24 +213,82 @@ export function KanbanBoard({
 
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
-      <div className="flex-1 overflow-auto p-5 kanban-scroll">
-        <div className="grid grid-cols-5 gap-4 min-w-[1040px] items-start h-full">
+      {/* Mobile single-lane stage switcher (< md) */}
+      <div
+        role="tablist"
+        aria-label="Board stages"
+        className="md:hidden px-4 bg-white border-b border-[#E2E5E9] flex items-center gap-4 overflow-x-auto no-scrollbar shrink-0"
+      >
+        {COLUMN_ORDER.map((colId, idx) => {
+          const count = tasks.filter((t) => t.column === colId).length;
+          const active = activeMobileLane === colId;
+          return (
+            <button
+              key={colId}
+              id={`board-tab-${colId}`}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              aria-controls={`board-panel-${colId}`}
+              tabIndex={active ? 0 : -1}
+              onClick={() => setActiveMobileLane(colId)}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowRight') {
+                  e.preventDefault();
+                  const next = COLUMN_ORDER[(idx + 1) % COLUMN_ORDER.length];
+                  setActiveMobileLane(next);
+                  document.getElementById(`board-tab-${next}`)?.focus();
+                } else if (e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  const prev = COLUMN_ORDER[(idx - 1 + COLUMN_ORDER.length) % COLUMN_ORDER.length];
+                  setActiveMobileLane(prev);
+                  document.getElementById(`board-tab-${prev}`)?.focus();
+                }
+              }}
+              className={`min-h-[44px] flex items-center gap-1.5 border-b-2 text-[13px] whitespace-nowrap shrink-0 tabular-nums transition-colors cursor-pointer ${
+                active
+                  ? 'border-[#1D4ED8] text-[#111318] font-semibold'
+                  : 'border-transparent text-[#64748B] font-medium hover:text-[#111318]'
+              }`}
+            >
+              <span>{COLUMN_LABELS[colId]}</span>
+              <span className={`font-mono text-[11.5px] ${active ? 'text-[#1D4ED8]' : 'text-[#64748B]'}`}>
+                {count}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="flex-1 overflow-auto p-4 sm:p-5 kanban-scroll md:snap-x md:snap-mandatory">
+        <div className="flex flex-col md:flex-row gap-4 items-stretch md:items-start min-h-full">
           {COLUMN_ORDER.map((columnId) => {
             const laneTasks = tasks
               .filter((t) => t.column === columnId)
               .sort((a, b) => a.order - b.order);
             const isDropTarget = dragOverColumn === columnId && draggingTaskId !== null;
             const highCount = laneTasks.filter((t) => t.priority === 'high').length;
+            const isMobileVisible = activeMobileLane === columnId;
 
             return (
               <div
                 key={columnId}
+                id={`board-panel-${columnId}`}
+                role="tabpanel"
+                aria-labelledby={`board-tab-${columnId}`}
                 onDragOver={(e) => handleDragOver(e, columnId)}
-                onDragLeave={() => {
-                  if (dragOverColumn === columnId) setDragOverColumn(null);
+                onDragLeave={(e) => {
+                  if (
+                    dragOverColumn === columnId &&
+                    !e.currentTarget.contains(e.relatedTarget as Node | null)
+                  ) {
+                    setDragOverColumn(null);
+                  }
                 }}
                 onDrop={(e) => handleDrop(e, columnId)}
-                className={`flex flex-col min-w-0 rounded-xl transition-colors ${
+                className={`${
+                  isMobileVisible ? 'flex' : 'hidden md:flex'
+                } w-full md:w-[276px] lg:w-[250px] xl:flex-1 xl:min-w-[205px] shrink-0 xl:shrink flex-col md:snap-start rounded-xl transition-colors ${
                   isDropTarget ? 'bg-[#F0F6FF] ring-1 ring-dashed ring-[#93C5FD] p-1.5 -m-1.5' : ''
                 }`}
               >
@@ -242,7 +312,7 @@ export function KanbanBoard({
                       onClick={onOpenNewTask}
                       aria-label="Add task to backlog"
                       title="Add task to backlog (N)"
-                      className="p-1 text-[#64748B] hover:text-[#1D4ED8] hover:bg-[#EFF6FF] rounded transition-colors cursor-pointer"
+                      className="p-2 md:p-1 -mr-1 md:mr-0 text-[#64748B] hover:text-[#1D4ED8] hover:bg-[#EFF6FF] rounded transition-colors cursor-pointer"
                     >
                       <Plus className="w-4 h-4" />
                     </button>
@@ -391,7 +461,7 @@ export function KanbanBoard({
       {activeEntries.length > 0 && (
         <div
           aria-live="polite"
-          className="px-5 py-2.5 bg-white border-t border-[#DBEAFE] flex items-center gap-4 overflow-x-auto kanban-scroll shrink-0"
+          className="px-4 sm:px-5 pt-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] bg-white border-t border-[#DBEAFE] flex items-center gap-3 sm:gap-4 overflow-x-auto no-scrollbar kanban-scroll shrink-0"
         >
           <span className="text-[11.5px] font-semibold text-[#1D4ED8] whitespace-nowrap shrink-0 tabular-nums">
             Live ({activeEntries.length})
@@ -425,6 +495,18 @@ export function KanbanBoard({
                   >
                     Steer
                   </button>
+                  {onStopWorker && (
+                    <button
+                      type="button"
+                      onClick={() => onStopWorker(task.id)}
+                      aria-label={`Stop ${meta.name} on ${task.code}`}
+                      title={`Stop ${meta.name}`}
+                      className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[#B91C1C] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Square className="w-2.5 h-2.5 fill-current" />
+                      <span>Stop</span>
+                    </button>
+                  )}
                 </div>
               );
             })}

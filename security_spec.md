@@ -25,3 +25,8 @@
 10. **Orphaned log write**: User A creates `/users/userA/tasks/nonexistent/logs/l1`.
 11. **Unbounded actions array**: User A creates `/users/userA/messages/m1` with 25 entries in `actions`.
 12. **Blanket list query**: User B runs `list /users/userA/tasks` without matching ownership.
+13. **Admin email spoof**: User B with `email: "swiftugandan@gmail.com"` and `email_verified: false` requests `get /users/userA/settings/config`.
+14. **Settings value poisoning**: User A updates `/users/userA/settings/config` with `maxAutoRevisions: 99`, `disabledActors: ["elena"]`, or `chiefCustomGuidance` > 1,000 chars.
+15. **Settings shadow field**: User A writes `/users/userA/settings/config` with extra key `role: "admin"`.
+16. **Cross-user settings write**: User B attempts to update `/users/userA/settings/config`.
+

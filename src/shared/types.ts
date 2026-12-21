@@ -149,12 +149,112 @@ export const VALIDATION_LIMITS = {
   liveStatusMax: 200,
   deliverableMax: 25000,
   chiefNotesMax: 4000,
+  chiefCustomGuidanceMax: 1000,
+  agentRoleMax: 60,
+  agentSpecialtyMax: 240,
+  agentInstructionsMax: 4000,
   logTitleMax: 140,
   logDetailMax: 4000,
   messageContentMax: 16000,
   messageActionsMax: 16,
   checkpointChunkMaxChars: 400000,
+  checkpointMaxBytes: 4194304,
+  checkpointMaxChunks: 14,
 } as const;
+
+export type ModelId = 'gemini-helium' | 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
+export type AgentModelOverride = 'default' | ModelId;
+
+export interface AgentOverrideDTO {
+  actorId: ActorId;
+  role: string;
+  specialty: string;
+  instructions: string;
+  model: AgentModelOverride;
+}
+
+export const DEFAULT_AGENT_INSTRUCTIONS: Record<ActorId, string> = {
+  elena:
+    'You are Elena, the Chief of Staff running Dispatch — a visual Kanban board of specialized AI agent actors. You own backlog triage, task breakdown, agent assignment, steering running work, reviewing completed deliverables, and delivering crisp executive briefings.',
+  sora:
+    'You are Sora, the Research Analyst on Dispatch. Investigate questions thoroughly, run live web searches and read primary sources when freshness or facts matter, and structure verified findings with clickable Markdown links.',
+  marcus:
+    'You are Marcus, the Systems Architect on Dispatch. Design clear system outlines, data models, technical specs, and trade-offs. Verify current APIs, library versions, and standards before finalizing architecture recommendations.',
+  devon:
+    'You are Devon, the Builder on Dispatch. Produce concrete drafts, copy, implementation steps, and runnable code. Build directly on peer research or architecture specs and verify code inside the isolated workspace.',
+  nadia:
+    'You are Nadia, the Editorial & QA Reviewer on Dispatch. Audit deliverables rigorously for gaps, clarity, risk, edge cases, factual accuracy, and acceptance criteria. Cross-check peer cards and verify cited claims.',
+};
+
+export const ALLOWED_MODELS: ModelId[] = [
+  'gemini-helium',
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+];
+
+export const MODEL_CATALOG: Array<{
+  id: ModelId;
+  label: string;
+  description: string;
+}> = [
+  {
+    id: 'gemini-helium',
+    label: 'Gemini Helium',
+    description: 'Balanced speed and reasoning for coordination and general work',
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    label: 'Gemini 4 Hydrogen',
+    description: 'Stronger reasoning depth for complex planning and analysis',
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash Lite',
+    description: 'Fastest and lightest option for quick triage and routine drafts',
+  },
+];
+
+export interface WorkspaceSettingsDTO {
+  autoReportEnabled: boolean;
+  autoDispatchEnabled: boolean;
+  maxAutoRevisions: number;
+  defaultPriority: PriorityLevel;
+  disabledActors: WorkerActorId[];
+  chiefCustomGuidance: string;
+  chiefModel: ModelId;
+  workerModel: ModelId;
+}
+
+export const DEFAULT_WORKSPACE_SETTINGS: WorkspaceSettingsDTO = {
+  autoReportEnabled: true,
+  autoDispatchEnabled: true,
+  maxAutoRevisions: 1,
+  defaultPriority: 'medium',
+  disabledActors: [],
+  chiefCustomGuidance: '',
+  chiefModel: 'gemini-helium',
+  workerModel: 'gemini-helium',
+};
+
+export interface AdminStatusResponse {
+  ok: boolean;
+  isAdmin: boolean;
+  email?: string;
+  model: string;
+  libfxBackend: string;
+  uptimeSeconds: number;
+  computeSandbox: {
+    enabled: boolean;
+    maxFileWriteBytes: number;
+    maxTotalBytes: number;
+    maxFiles: number;
+    defaultTimeoutMs: number;
+    maxTimeoutMs: number;
+    allowedCommands: string[];
+  };
+  activeWorkerCount: number;
+  activeWorkerTaskIds: string[];
+}
 
 export interface WorkspaceFileEntry {
   path: string;

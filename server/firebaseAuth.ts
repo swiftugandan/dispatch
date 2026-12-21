@@ -27,14 +27,17 @@ function getFirebaseProjectId(): string {
   throw new Error('Firebase projectId is not configured on the server.');
 }
 
-async function getGooglePublicCerts(): Promise<Record<string, string>> {
+async function getGooglePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
   const now = Date.now();
-  if (cachedCerts && cachedCerts.expiresAt > now) {
+  if (!forceRefresh && cachedCerts && cachedCerts.expiresAt > now) {
     return cachedCerts.keys;
   }
-  const resp = await globalThis.fetch(GOOGLE_CERTS_URL, { method: 'GET' });
+  const resp = await globalThis.fetch(GOOGLE_CERTS_URL, {
+    method: 'GET',
+    signal: AbortSignal.timeout(8000),
+  });
   if (!resp.ok) {
-    throw new Error(`Failed to fetch Firebase public certs (${resp.status}).`);
+    throw new Error('Failed to fetch Firebase signing keys.');
   }
   const keys = (await resp.json()) as Record<string, string>;
   const cacheControl = resp.headers.get('cache-control') || '';
@@ -50,28 +53,39 @@ function base64UrlToBuffer(input: string): Buffer {
   return Buffer.from(padded, 'base64');
 }
 
+function safeParseJwtJson<T>(segment: string, label: string): T {
+  try {
+    return JSON.parse(base64UrlToBuffer(segment).toString('utf8')) as T;
+  } catch {
+    throw new Error(`Malformed auth token ${label}.`);
+  }
+}
+
 export interface VerifiedFirebaseUser {
   uid: string;
   email?: string;
+  emailVerified: boolean;
 }
 
 export async function verifyFirebaseIdToken(token: string): Promise<VerifiedFirebaseUser> {
   const trimmed = token.trim();
   const parts = trimmed.split('.');
-  if (parts.length !== 3) {
+  if (parts.length !== 3 || parts.some((p) => p.length === 0)) {
     throw new Error('Malformed auth token.');
   }
   const [headerB64, payloadB64, sigB64] = parts;
-  const header = JSON.parse(base64UrlToBuffer(headerB64).toString('utf8')) as {
-    alg?: string;
-    kid?: string;
-  };
+  const header = safeParseJwtJson<{ alg?: string; kid?: string }>(headerB64, 'header');
   if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
     throw new Error('Unsupported auth token algorithm.');
   }
 
-  const certs = await getGooglePublicCerts();
-  const certPem = certs[header.kid];
+  let certs = await getGooglePublicCerts(false);
+  let certPem = certs[header.kid];
+  if (!certPem) {
+    // Force a single refresh in case Google rotated signing keys while our cache was warm.
+    certs = await getGooglePublicCerts(true);
+    certPem = certs[header.kid];
+  }
   if (!certPem) {
     throw new Error('Auth token signing key not recognized.');
   }
@@ -84,14 +98,15 @@ export async function verifyFirebaseIdToken(token: string): Promise<VerifiedFire
     throw new Error('Invalid auth token signature.');
   }
 
-  const payload = JSON.parse(base64UrlToBuffer(payloadB64).toString('utf8')) as {
+  const payload = safeParseJwtJson<{
     aud?: string;
     iss?: string;
     sub?: string;
     exp?: number;
     iat?: number;
     email?: string;
-  };
+    email_verified?: boolean;
+  }>(payloadB64, 'payload');
 
   const projectId = getFirebaseProjectId();
   const nowSec = Math.floor(Date.now() / 1000);
@@ -111,7 +126,11 @@ export async function verifyFirebaseIdToken(token: string): Promise<VerifiedFire
     throw new Error('Auth token subject invalid.');
   }
 
-  return { uid: payload.sub, email: typeof payload.email === 'string' ? payload.email : undefined };
+  return {
+    uid: payload.sub,
+    email: typeof payload.email === 'string' ? payload.email : undefined,
+    emailVerified: payload.email_verified === true,
+  };
 }
 
 export async function extractVerifiedUser(req: Request): Promise<VerifiedFirebaseUser | null> {
@@ -125,6 +144,15 @@ export async function extractVerifiedUser(req: Request): Promise<VerifiedFirebas
 export interface AuthenticatedRequest extends Request {
   firebaseUser?: VerifiedFirebaseUser;
 }
+
+const SAFE_AUTH_ERROR_PREFIXES = [
+  'Malformed auth token',
+  'Unsupported auth token',
+  'Auth token ',
+  'Invalid auth token',
+  'Failed to fetch Firebase signing keys',
+  'Firebase projectId is not configured',
+];
 
 export async function requireFirebaseAuth(
   req: AuthenticatedRequest,
@@ -140,9 +168,13 @@ export async function requireFirebaseAuth(
     req.firebaseUser = user;
     next();
   } catch (err) {
+    const raw = err instanceof Error ? err.message : '';
+    const safeMsg = SAFE_AUTH_ERROR_PREFIXES.some((prefix) => raw.startsWith(prefix))
+      ? raw
+      : 'Invalid authentication token.';
     res.status(401).json({
       ok: false,
-      error: err instanceof Error ? err.message : 'Invalid authentication token.',
+      error: safeMsg,
     });
   }
 }
