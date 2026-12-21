@@ -233,7 +233,7 @@ services:
     mem_limit: 1536m
     mem_reservation: 512m
     tmpfs:
-      - /tmp:rw,nosuid,size=512m
+      - /tmp:rw,nosuid,size=768m
     depends_on:
       dispatch-migrate:
         condition: service_completed_successfully

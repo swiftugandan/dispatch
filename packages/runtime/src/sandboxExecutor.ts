@@ -18,6 +18,7 @@ import {
   type StoredFilePreview,
   type WorkspaceObjectStore,
 } from '@dispatch/platform';
+import { prepareUnkernelImage } from './unkernelImage.js';
 
 export interface SandboxSession {
   readonly runtime: SandboxRuntimeMode;
@@ -162,7 +163,9 @@ async function syncBackToStore(
 
 function buildScrubbedEnv(workDir: string): NodeJS.ProcessEnv {
   return {
-    PATH: '/usr/local/bin:/usr/bin:/bin',
+    // The directory of the running Node binary keeps `node` resolvable on hosts that install it
+    // outside the standard prefixes (Homebrew, nvm).
+    PATH: [...new Set([path.dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'])].join(':'),
     HOME: workDir,
     TMPDIR: workDir,
     TMP: workDir,
@@ -522,9 +525,12 @@ export class NodeSandboxExecutor implements SandboxExecutor {
 export class UnkernelSandboxExecutor implements SandboxExecutor {
   readonly runtime: SandboxRuntimeMode = 'unkernel';
   private readonly objectStore: WorkspaceObjectStore;
+  private readonly imageDir: string | undefined;
+  private warnedNoImage = false;
 
-  constructor(objectStore: WorkspaceObjectStore) {
+  constructor(objectStore: WorkspaceObjectStore, opts: { imageDir?: string } = {}) {
     this.objectStore = objectStore;
+    this.imageDir = opts.imageDir;
   }
 
   async openSession(ownerId: string, taskId: string): Promise<SandboxSession> {
@@ -535,15 +541,15 @@ export class UnkernelSandboxExecutor implements SandboxExecutor {
 
     let vmPromise: Promise<{
       exec: (
-        cmd: string,
-        opts?: { cwd?: string; env?: Record<string, string>; signal?: AbortSignal },
+        file: string,
+        args?: string[],
+        opts?: { cwd?: string; user?: string; env?: Record<string, string>; signal?: AbortSignal },
       ) => Promise<{
         stdout: string;
         stderr: string;
         exitCode: number;
       }>;
-      close?: () => Promise<void>;
-      poweroff?: () => Promise<void>;
+      stop(): void;
     }> | null = null;
 
     const getVm = async () => {
@@ -553,25 +559,39 @@ export class UnkernelSandboxExecutor implements SandboxExecutor {
           const support = await uk.checkSupport();
           if (!support.ok) {
             throw new Error(
-              `unkernel Wasm Linux VM requires WebAssembly JSPI (${JSON.stringify(support)}). Run worker with --experimental-wasm-jspi or set SANDBOX_RUNTIME=node.`,
+              `unkernel Wasm Linux VM requires WebAssembly JSPI (${JSON.stringify(support)}). Run the worker on Node 24 or newer, or set SANDBOX_RUNTIME=node.`,
+            );
+          }
+          // Boot the prebuilt image (Python and Node installed) with a throwaway overlay, so a
+          // session cannot change the image or affect another session. Without a built image
+          // the guest is a bare Alpine with no language runtimes.
+          const image = await prepareUnkernelImage(this.imageDir);
+          if (!image && !this.warnedNoImage) {
+            this.warnedNoImage = true;
+            console.warn(
+              'unkernel sandbox image not found (SANDBOX_IMAGE_DIR): the guest has no Python or Node. ' +
+                'Build it with `npm run build:sandbox-image`.',
             );
           }
           const kernel = await uk.createKernel({
+            distro: image?.distro ?? (await uk.fetchDistro('alpine')),
+            ...(image ? { disks: [await uk.openDisk(image.dataDisk, { snapshot: true })] } : {}),
+            memoryMiB: 512,
             mounts: {
               '/workspace': uk.nodeFs(workDirReal),
             },
           });
           return kernel as unknown as {
             exec: (
-              cmd: string,
-              opts?: { cwd?: string; env?: Record<string, string>; signal?: AbortSignal },
+              file: string,
+              args?: string[],
+              opts?: { cwd?: string; user?: string; env?: Record<string, string>; signal?: AbortSignal },
             ) => Promise<{
               stdout: string;
               stderr: string;
               exitCode: number;
             }>;
-            close?: () => Promise<void>;
-            poweroff?: () => Promise<void>;
+            stop(): void;
           };
         })();
       }
@@ -602,8 +622,11 @@ export class UnkernelSandboxExecutor implements SandboxExecutor {
 
       try {
         const commandLine = [cmd, ...args].map(shellEscape).join(' ');
-        const res = await vm.exec(`cd /workspace && ${commandLine}`, {
+        // unkernel's exec(file, args, options) runs a program directly, so go through a shell.
+        const res = await vm.exec('/bin/sh', ['-c', `cd /workspace && ${commandLine}`], {
           cwd: '/workspace',
+          // The Alpine guest has no unprivileged account; the VM is the isolation boundary.
+          user: 'root',
           env: { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/workspace', TMPDIR: '/tmp' },
           signal: controller.signal,
         });
@@ -654,8 +677,7 @@ export class UnkernelSandboxExecutor implements SandboxExecutor {
         if (!vmPromise) return;
         const vm = await vmPromise.catch(() => null);
         if (!vm) return;
-        if (typeof vm.poweroff === 'function') await vm.poweroff().catch(() => {});
-        else if (typeof vm.close === 'function') await vm.close().catch(() => {});
+        vm.stop();
       },
     });
   }
@@ -664,9 +686,10 @@ export class UnkernelSandboxExecutor implements SandboxExecutor {
 export function createSandboxExecutor(
   runtime: SandboxRuntimeMode,
   objectStore: WorkspaceObjectStore,
+  opts: { imageDir?: string } = {},
 ): SandboxExecutor {
   if (runtime === 'node') {
     return new NodeSandboxExecutor(objectStore);
   }
-  return new UnkernelSandboxExecutor(objectStore);
+  return new UnkernelSandboxExecutor(objectStore, opts);
 }

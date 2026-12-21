@@ -14,13 +14,14 @@
     "packages/*"
   ],
   "engines": {
-    "node": ">=22.18.0"
+    "node": ">=24.0.0"
   },
   "scripts": {
     "dev": "tsx --conditions=development server.ts",
     "build": "npm run build:packages && npm run build:web && npm run build:workflows",
     "build:packages": "tsc -b tsconfig.build.json",
     "build:web": "vite build --config apps/web/vite.config.ts",
+    "build:sandbox-image": "tsx --conditions=development packages/runtime/src/buildSandboxImage.ts",
     "build:workflows": "tsx --conditions=development packages/workflows/src/bundle.ts",
     "start": "node server.ts",
     "preview": "vite preview --config apps/web/vite.config.ts",

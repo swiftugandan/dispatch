@@ -2,7 +2,9 @@
 
 # Stage 1: Install full workspace dependencies, compile TypeScript packages, build Vite SPA,
 # and pre-bundle deterministic Temporal workflows.
-FROM node:22-bookworm-slim AS builder
+# Node 24 or newer is required at runtime: the unkernel Wasm sandbox needs WebAssembly JSPI
+# (WebAssembly.Suspending / promising), which Node 22's V8 does not provide even with a flag.
+FROM node:24-bookworm-slim AS builder
 WORKDIR /app
 
 RUN corepack enable
@@ -32,8 +34,12 @@ COPY server.ts ./
 
 RUN npm run build
 
+# Prebuild the sandbox guest (Alpine + Python + Node) for the unkernel runtime. Needs network at
+# build time only; at run time sandboxes boot it with a throwaway overlay and no network.
+RUN node packages/runtime/dist/buildSandboxImage.js /opt/sandbox-image
+
 # Stage 2: Install production-only dependencies (glibc for @temporalio/worker Rust Core & unkernel Wasm)
-FROM node:22-bookworm-slim AS prod-deps
+FROM node:24-bookworm-slim AS prod-deps
 WORKDIR /app
 
 RUN corepack enable
@@ -66,7 +72,7 @@ RUN rm -rf /app/node_modules/unkernel \
     /app/node_modules/.pnpm/@temporalio+core-bridge*
 
 # Stage 3: Shared hardened non-root runtime base (compiled dist/ artifacts only, zero TypeScript sources)
-FROM node:22-bookworm-slim AS runtime-base
+FROM node:24-bookworm-slim AS runtime-base
 
 LABEL org.opencontainers.image.title="Dispatch" \
       org.opencontainers.image.description="100% local-first, 12-factor agent Kanban board powered by Temporal, PostgreSQL, Redis, MinIO/S3, and unkernel" \
@@ -122,19 +128,29 @@ CMD ["node", "apps/api/dist/server.js"]
 # Target C: Dedicated Temporal Worker runtime (with unkernel Wasm sandbox & Temporal Rust Core)
 FROM runtime-base AS runtime-worker
 ENV DISPATCH_ROLE=worker \
-    PORT=3001
+    PORT=3001 \
+    SANDBOX_IMAGE_DIR=/opt/sandbox-image
+# python3 serves the lean SANDBOX_RUNTIME=node mode; the unkernel guest carries its own.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder --chown=10001:10001 /opt/sandbox-image /opt/sandbox-image
 COPY --from=prod-deps --chown=10001:10001 /app/node_modules ./node_modules
 COPY --from=builder --chown=10001:10001 /app/apps/worker/dist ./apps/worker/dist
 USER 10001:10001
 EXPOSE 3001 9090
 HEALTHCHECK --interval=15s --timeout=5s --start-period=25s --retries=3 \
   CMD node -e "const p=process.env.PORT||3001; fetch('http://127.0.0.1:'+p+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-# V8 flags such as JSPI (needed by the unkernel Wasm sandbox) are rejected in NODE_OPTIONS, so pass them on the command line.
-CMD ["node", "--experimental-wasm-jspi", "apps/worker/dist/server.js"]
+CMD ["node", "apps/worker/dist/server.js"]
 
 # Target D (Default): Unified all-in-one 12-factor runtime (override role via DISPATCH_ROLE)
 FROM runtime-base AS runtime-all
-ENV DISPATCH_ROLE=all
+ENV DISPATCH_ROLE=all \
+    SANDBOX_IMAGE_DIR=/opt/sandbox-image
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder --chown=10001:10001 /opt/sandbox-image /opt/sandbox-image
 COPY --from=prod-deps --chown=10001:10001 /app/node_modules ./node_modules
 COPY --chown=10001:10001 server.ts ./
 COPY --from=builder --chown=10001:10001 /app/apps/api/dist ./apps/api/dist
@@ -144,4 +160,4 @@ USER 10001:10001
 EXPOSE 3000 9090
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
   CMD node -e "const p=process.env.PORT||3000; fetch('http://127.0.0.1:'+p+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-CMD ["node", "--experimental-wasm-jspi", "server.ts"]
+CMD ["node", "server.ts"]

@@ -117,6 +117,82 @@ export async function closeLocalLlmProxy(): Promise<void> {
   await new Promise<void>((resolve) => srv.close(() => resolve()));
 }
 
+const OPENAI_REASONING_MODEL_RE = /^(gpt-5|o\d)/i;
+
+/**
+ * OpenAI's GPT-5 and o-series chat models (including Azure OpenAI deployments of them) reject
+ * `max_tokens` and any non-default sampling parameter. Rewrite an OpenAI-compatible chat request
+ * body so those models accept it; bodies for other models are returned unchanged.
+ */
+export function adaptOpenAiChatBody(rawBody: string): string {
+  let body: Record<string, unknown>;
+  try {
+    body = JSON.parse(rawBody) as Record<string, unknown>;
+  } catch {
+    return rawBody;
+  }
+  if (typeof body.model !== 'string' || !OPENAI_REASONING_MODEL_RE.test(body.model)) {
+    return rawBody;
+  }
+  if ('max_tokens' in body) {
+    body.max_completion_tokens ??= body.max_tokens;
+    delete body.max_tokens;
+  }
+  delete body.temperature;
+  delete body.top_p;
+  return JSON.stringify(body);
+}
+
+/**
+ * Azure OpenAI streams a leading chunk that has an empty `choices` array and only carries
+ * content-filter results. Strict OpenAI stream parsers reject it, so it is dropped. A chunk with
+ * empty `choices` that carries `usage` (the final usage chunk) is kept.
+ */
+export function isEmptyOpenAiStreamEvent(sseEvent: string): boolean {
+  const dataLine = sseEvent.split('\n').find((line) => line.startsWith('data:'));
+  if (!dataLine) return false;
+  const payload = dataLine.slice(5).trim();
+  if (!payload || payload === '[DONE]') return false;
+  try {
+    const chunk = JSON.parse(payload) as { choices?: unknown; usage?: unknown };
+    return Array.isArray(chunk.choices) && chunk.choices.length === 0 && !chunk.usage;
+  } catch {
+    return false;
+  }
+}
+
+function dropEmptyOpenAiStreamEvents(resp: Response): Response {
+  const contentType = resp.headers.get('content-type') ?? '';
+  if (!resp.body || !contentType.includes('text/event-stream')) return resp;
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let buffer = '';
+  const emit = (controller: TransformStreamDefaultController<Uint8Array>, event: string) => {
+    if (!isEmptyOpenAiStreamEvent(event)) controller.enqueue(encoder.encode(`${event}\n\n`));
+  };
+  const filtered = resp.body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        buffer += decoder.decode(chunk, { stream: true }).replace(/\r\n/g, '\n');
+        let boundary = buffer.indexOf('\n\n');
+        while (boundary !== -1) {
+          emit(controller, buffer.slice(0, boundary));
+          buffer = buffer.slice(boundary + 2);
+          boundary = buffer.indexOf('\n\n');
+        }
+      },
+      flush(controller) {
+        if (buffer.trim()) emit(controller, buffer.trimEnd());
+      },
+    }),
+  );
+  return new Response(filtered, {
+    status: resp.status,
+    statusText: resp.statusText,
+    headers: resp.headers,
+  });
+}
+
 export function createDispatchFetch(
   providerLabel = 'local_openai',
   model = 'default',
@@ -137,16 +213,22 @@ export function createDispatchFetch(
       },
       async () => {
         try {
+          const body =
+            providerLabel === 'local_openai' && typeof init?.body === 'string'
+              ? adaptOpenAiChatBody(init.body)
+              : init?.body;
           const resp = await globalThis.fetch(input, {
             ...init,
+            body,
             headers,
             redirect: init?.redirect ?? 'manual',
           });
+          const result = providerLabel === 'local_openai' ? dropEmptyOpenAiStreamEvents(resp) : resp;
           const outcome = resp.ok ? 'ok' : `http_${resp.status}`;
           const elapsedSec = Number(process.hrtime.bigint() - startedNs) / 1e9;
           llmRequestsTotal.inc({ provider: providerLabel, model, role, outcome });
           llmLatencySeconds.observe({ provider: providerLabel, model, role, outcome }, elapsedSec);
-          return resp;
+          return result;
         } catch (err) {
           const elapsedSec = Number(process.hrtime.bigint() - startedNs) / 1e9;
           llmRequestsTotal.inc({
