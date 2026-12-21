@@ -716,24 +716,25 @@ export function TaskInspectorDrawer({
               </div>
 
               {/* Touch-friendly Stage switcher (mobile & tablet move control) */}
-              <div className="flex items-center justify-between gap-4 pb-4 border-b border-[#F1F5F9]">
-                <div>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4 pb-4 border-b border-[#F1F5F9]">
+                <div className="min-w-0 flex-1">
                   <label htmlFor="inspector-stage-select" className="text-[12.5px] font-semibold text-[#334155]">
                     Stage
                   </label>
                   <p className="text-[12px] text-[#64748B]">Move this card across board lanes</p>
                 </div>
-                <Select
-                  id="inspector-stage-select"
-                  value={task.column}
-                  options={STAGE_OPTIONS}
-                  onChange={(nextCol) => {
-                    if (nextCol !== task.column) {
-                      void onMoveTask(task.id, nextCol);
-                    }
-                  }}
-                  className="w-[164px] shrink-0"
-                />
+                <div className="w-full sm:w-[180px] shrink-0">
+                  <Select
+                    id="inspector-stage-select"
+                    value={task.column}
+                    options={STAGE_OPTIONS}
+                    onChange={(nextCol) => {
+                      if (nextCol !== task.column) {
+                        void onMoveTask(task.id, nextCol);
+                      }
+                    }}
+                  />
+                </div>
               </div>
 
               {/* Brief (inline editable) */}

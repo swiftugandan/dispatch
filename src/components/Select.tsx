@@ -258,6 +258,8 @@ export function Select<T extends string | number>({
         )
       : null;
 
+  const hasExplicitWidth = /(?:^|\s)w-\S+/.test(className);
+
   return (
     <>
       <button
@@ -272,7 +274,7 @@ export function Select<T extends string | number>({
         aria-activedescendant={open ? `${listboxId}-opt-${activeIndex}` : undefined}
         onClick={() => !disabled && setOpen((prev) => !prev)}
         onKeyDown={handleKeyDown}
-        className={`w-full min-h-[44px] sm:min-h-0 px-3.5 py-2.5 text-left text-[15px] sm:text-[13.5px] bg-white border rounded-md flex items-center justify-between gap-3 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+        className={`${hasExplicitWidth ? '' : 'w-full '}min-h-[44px] sm:min-h-0 px-3.5 py-2.5 text-left text-[15px] sm:text-[13.5px] bg-white border rounded-md flex items-center justify-between gap-3 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
           open
             ? 'border-[#1D4ED8] ring-2 ring-[#1D4ED8]/15'
             : 'border-[#D1D5DB] hover:border-[#9CA3AF]'
