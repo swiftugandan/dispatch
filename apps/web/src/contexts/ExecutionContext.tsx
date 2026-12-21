@@ -10,7 +10,7 @@ import {
 } from 'react';
 import { runChiefExecution, type ChiefTurnInput } from '../lib/execution/chiefRunner';
 import { runWorkerExecution } from '../lib/execution/workerRunner';
-import { clearChiefConversation, type StoredTask } from '../lib/store';
+import { clearChiefConversation, fetchActiveRuns, type StoredTask } from '../lib/store';
 import { toBoardTaskDTO } from '../lib/workspaceHelpers';
 import {
   ACTOR_ROSTER,
@@ -57,6 +57,7 @@ export function ExecutionProvider({ children }: { children: ReactNode }) {
   const {
     uid,
     user,
+    tasks,
     tasksRef,
     settingsRef,
     agentOverridesRef,
@@ -78,7 +79,17 @@ export function ExecutionProvider({ children }: { children: ReactNode }) {
   const [chiefError, setChiefError] = useState<string | null>(null);
   const [lastFailedChiefText, setLastFailedChiefText] = useState<string | null>(null);
 
-  const [activeWorkerTaskIds, setActiveWorkerTaskIds] = useState<Record<string, WorkerActorId>>({});
+  const [localActiveWorkerTaskIds, setActiveWorkerTaskIds] = useState<
+    Record<string, WorkerActorId>
+  >({});
+  // Runs the server reports as executing, including ones started from another tab or before a reload.
+  const [remoteActiveWorkerTaskIds, setRemoteActiveWorkerTaskIds] = useState<
+    Record<string, WorkerActorId>
+  >({});
+  const activeWorkerTaskIds = useMemo(
+    () => ({ ...remoteActiveWorkerTaskIds, ...localActiveWorkerTaskIds }),
+    [remoteActiveWorkerTaskIds, localActiveWorkerTaskIds],
+  );
   const [liveCaptions, setLiveCaptions] = useState<Record<string, string>>({});
   const [liveTranscripts, setLiveTranscripts] = useState<Record<string, string>>({});
 
@@ -104,6 +115,50 @@ export function ExecutionProvider({ children }: { children: ReactNode }) {
       workers.clear();
     };
   }, []);
+
+  const inProgressKey = useMemo(
+    () =>
+      tasks
+        .filter((t) => t.column === 'in_progress' && t.assigneeId !== 'none')
+        .map((t) => t.id)
+        .sort()
+        .join(','),
+    [tasks],
+  );
+
+  useEffect(() => {
+    if (!uid) return;
+    let cancelled = false;
+    const sync = async () => {
+      try {
+        const runs = await fetchActiveRuns();
+        if (cancelled) return;
+        const next: Record<string, WorkerActorId> = {};
+        const knownTaskIds = new Set(tasksRef.current.map((t) => t.id));
+        for (const run of runs) {
+          if (knownTaskIds.has(run.taskId)) next[run.taskId] = run.actorId;
+        }
+        setRemoteActiveWorkerTaskIds((prev) => {
+          const prevKeys = Object.keys(prev);
+          const nextKeys = Object.keys(next);
+          const same =
+            prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[k] === next[k]);
+          return same ? prev : next;
+        });
+      } catch {
+        // Keep the last known state; the next tick retries.
+      }
+    };
+    void sync();
+    if (!inProgressKey) return () => {
+      cancelled = true;
+    };
+    const timer = window.setInterval(() => void sync(), 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [uid, inProgressKey, tasksRef]);
 
   const scheduleReportDrain = useCallback(() => {
     if (chiefBusyRef.current) return;

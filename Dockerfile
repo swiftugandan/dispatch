@@ -122,20 +122,19 @@ CMD ["node", "apps/api/dist/server.js"]
 # Target C: Dedicated Temporal Worker runtime (with unkernel Wasm sandbox & Temporal Rust Core)
 FROM runtime-base AS runtime-worker
 ENV DISPATCH_ROLE=worker \
-    PORT=3001 \
-    NODE_OPTIONS="--experimental-wasm-jspi"
+    PORT=3001
 COPY --from=prod-deps --chown=10001:10001 /app/node_modules ./node_modules
 COPY --from=builder --chown=10001:10001 /app/apps/worker/dist ./apps/worker/dist
 USER 10001:10001
 EXPOSE 3001 9090
 HEALTHCHECK --interval=15s --timeout=5s --start-period=25s --retries=3 \
   CMD node -e "const p=process.env.PORT||3001; fetch('http://127.0.0.1:'+p+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-CMD ["node", "apps/worker/dist/server.js"]
+# V8 flags such as JSPI (needed by the unkernel Wasm sandbox) are rejected in NODE_OPTIONS, so pass them on the command line.
+CMD ["node", "--experimental-wasm-jspi", "apps/worker/dist/server.js"]
 
 # Target D (Default): Unified all-in-one 12-factor runtime (override role via DISPATCH_ROLE)
 FROM runtime-base AS runtime-all
-ENV DISPATCH_ROLE=all \
-    NODE_OPTIONS="--experimental-wasm-jspi"
+ENV DISPATCH_ROLE=all
 COPY --from=prod-deps --chown=10001:10001 /app/node_modules ./node_modules
 COPY --chown=10001:10001 server.ts ./
 COPY --from=builder --chown=10001:10001 /app/apps/api/dist ./apps/api/dist
@@ -145,4 +144,4 @@ USER 10001:10001
 EXPOSE 3000 9090
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
   CMD node -e "const p=process.env.PORT||3000; fetch('http://127.0.0.1:'+p+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-CMD ["node", "server.ts"]
+CMD ["node", "--experimental-wasm-jspi", "server.ts"]

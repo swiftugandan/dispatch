@@ -25,7 +25,10 @@ async function main() {
     otelExporterEndpoint: config.otelExporterEndpoint,
   });
 
-  const db = config.databaseUrl ? createDrizzleDatabase(config.databaseUrl) : null;
+  const db = config.databaseUrl ? createDrizzleDatabase(config.databaseUrl, {
+    chiefModel: config.defaultChiefModel,
+    workerModel: config.defaultWorkerModel,
+  }) : null;
   if (db) {
     await db.migrate();
   }

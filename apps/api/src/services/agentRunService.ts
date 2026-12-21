@@ -167,6 +167,30 @@ export class AgentRunService {
     return coord;
   }
 
+  /** Runs currently executing for this owner, regardless of which browser tab started them. */
+  async listActiveRuns(
+    ownerId: string,
+  ): Promise<Array<{ taskId: string; runId: string; actorId: WorkerActorId }>> {
+    const { coord } = this.deps;
+    if (!coord) return [];
+    const prefix = `dispatch:active:${ownerId}:`;
+    const keys = await coord.listKeys(prefix).catch(() => [] as string[]);
+    const runs: Array<{ taskId: string; runId: string; actorId: WorkerActorId }> = [];
+    for (const key of keys) {
+      const raw = await coord.get(key).catch(() => null);
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw) as { runId?: string; actorId?: WorkerActorId };
+        if (parsed.runId && parsed.actorId) {
+          runs.push({ taskId: key.slice(prefix.length), runId: parsed.runId, actorId: parsed.actorId });
+        }
+      } catch {
+        // Ignore malformed entries; they expire on their own.
+      }
+    }
+    return runs;
+  }
+
   async steerActiveRun(
     ownerId: string,
     taskId: string,

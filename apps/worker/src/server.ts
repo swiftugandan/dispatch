@@ -25,7 +25,10 @@ async function main() {
   if (!config.databaseUrl) {
     throw new Error('DATABASE_URL is required for @dispatch/worker.');
   }
-  const db = createDrizzleDatabase(config.databaseUrl);
+  const db = createDrizzleDatabase(config.databaseUrl, {
+    chiefModel: config.defaultChiefModel,
+    workerModel: config.defaultWorkerModel,
+  });
   await db.migrate();
   const coord = createCoordinationStore(config);
   const objectStore = createWorkspaceObjectStore(config);
